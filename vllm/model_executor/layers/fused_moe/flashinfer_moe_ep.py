@@ -216,6 +216,14 @@ def flashinfer_moe_ep_unsupported_reasons(
         or (weight_format == "mxfp4" and capability == _SM90_CAPABILITY)
     ):
         unsupported.append("EPLB")
+    # Reject Elastic EP on SM107 CuTeDSL: NVSHMEM bootstrap needs global ranks,
+    # which the stateless EP group does not have.
+    if (
+        spec.kernel == "cutedsl"
+        and capability == _SM107_CAPABILITY
+        and vllm_config.parallel_config.enable_elastic_ep
+    ):
+        unsupported.append("Elastic EP on SM107")
     return tuple(unsupported)
 
 

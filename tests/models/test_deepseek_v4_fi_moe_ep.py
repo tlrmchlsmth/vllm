@@ -193,7 +193,9 @@ def megakernel_host(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """A vLLM config without DBO/EPLB/weight transfer, on a supported device."""
     config = SimpleNamespace(
         weight_transfer_config=None,
-        parallel_config=SimpleNamespace(enable_dbo=False, enable_eplb=False),
+        parallel_config=SimpleNamespace(
+            enable_dbo=False, enable_eplb=False, enable_elastic_ep=False
+        ),
     )
     monkeypatch.setattr(fi_ep, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(
@@ -274,18 +276,34 @@ def test_sm107_admits_cutedsl_and_refuses_deep_gemm(monkeypatch, megakernel_host
     assert _is_supported(deep_gemm, kMxfp4Static, None) == (True, "")
 
 
-def test_sm107_refuses_eplb(monkeypatch, megakernel_host):
+def test_sm107_cutedsl_accepts_fixed_size_eplb(monkeypatch, megakernel_host):
     megakernel_host.parallel_config.enable_eplb = True
     moe = _megakernel_moe(FLASHINFER_MOE_EP_CUTEDSL)
 
     monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 7))
-    _, reason = _is_supported(moe, kNvfp4Static, kNvfp4Dynamic)
-    assert reason.endswith("EPLB on SM107")
-    _, reason = _is_supported(moe, kMxfp4Static, None)
-    assert reason.endswith("EPLB on SM107")
+    assert _is_supported(moe, kNvfp4Static, kNvfp4Dynamic) == (True, "")
+    assert _is_supported(moe, kMxfp4Static, None) == (True, "")
 
     monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 0))
     assert _is_supported(moe, kNvfp4Static, kNvfp4Dynamic) == (True, "")
+
+
+@pytest.mark.parametrize(
+    ("weight_key", "activation_key"),
+    [(kNvfp4Static, kNvfp4Dynamic), (kMxfp4Static, None)],
+    ids=["nvfp4", "mxfp4"],
+)
+def test_sm107_cutedsl_rejects_elastic_ep(
+    monkeypatch, megakernel_host, weight_key, activation_key
+):
+    megakernel_host.parallel_config.enable_eplb = True
+    megakernel_host.parallel_config.enable_elastic_ep = True
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 7))
+    moe = _megakernel_moe(FLASHINFER_MOE_EP_CUTEDSL)
+
+    supported, reason = _is_supported(moe, weight_key, activation_key)
+    assert not supported
+    assert reason.endswith("Elastic EP on SM107")
 
 
 def test_sm107_epilogue_uses_checkpoint_activation_scales(monkeypatch):

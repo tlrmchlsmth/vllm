@@ -37,7 +37,13 @@ from tests.distributed.eplb_utils import distributed_run, set_env_vars_and_devic
 from tests.kernels.moe.utils import make_dummy_moe_config
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.kernel import FLASHINFER_MOE_EP_CUTEDSL, FLASHINFER_MOE_EP_DEEP_GEMM
-from vllm.distributed.parallel_state import ensure_model_parallel_initialized
+from vllm.distributed.eplb.eplb_communicator import create_eplb_communicator
+from vllm.distributed.eplb.eplb_state import compute_logical_maps
+from vllm.distributed.eplb.rebalance_execute import rearrange_expert_weights_inplace
+from vllm.distributed.parallel_state import (
+    ensure_model_parallel_initialized,
+    get_eplb_group,
+)
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe import flashinfer_moe_ep as fi_ep
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -59,6 +65,7 @@ from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import (
     mxfp4_moe_ep_weights,
     sm90_fp8_block_moe_ep_weights,
 )
+from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
     make_mxfp4_moe_quant_config,
@@ -66,6 +73,8 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
 from vllm.model_executor.layers.fused_moe.prepare_finalize.passthrough import (
     PassThroughPrepareAndFinalize,
 )
+from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
+from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8Static128BlockSym,
@@ -1005,6 +1014,129 @@ def test_sm107_mxfp4_init_warmup_forward_is_exact_on_grid_inputs(
         routing_method,
         swiglu_limit,
     )
+
+
+@torch.no_grad()
+def _sm107_eplb_migration(env: dict[str, str], world_size: int, nvfp4: bool) -> None:
+    set_env_vars_and_device(env)
+    rank = torch.distributed.get_rank()
+    device = torch.device(f"cuda:{rank}")
+    init_workspace_manager(device)
+    config = VllmConfig()
+    config.parallel_config.data_parallel_size = world_size
+    config.parallel_config.data_parallel_rank = rank
+    config.parallel_config.enable_expert_parallel = True
+    config.parallel_config.enable_eplb = True
+    config.parallel_config.all2all_backend = "passthrough"
+    config.kernel_config.moe_backend = FLASHINFER_MOE_EP_CUTEDSL
+    config.scheduler_config.max_num_batched_tokens = MAX_TOKENS_PER_RANK
+
+    geometry = GEOMETRIES[1]
+    num_experts = geometry.num_experts
+    num_local = num_experts // world_size
+    quant_config = (
+        ModelOptNvFp4Config(is_checkpoint_nvfp4_serialized=True)
+        if nvfp4
+        else Mxfp4Config()
+    )
+    with set_current_vllm_config(config):
+        ensure_model_parallel_initialized(
+            tensor_model_parallel_size=1, pipeline_model_parallel_size=1
+        )
+        with torch.device(device):
+            moe = FusedMoEFactory(
+                num_experts=num_experts,
+                top_k=geometry.top_k,
+                hidden_size=geometry.hidden_size,
+                intermediate_size=geometry.intermediate_size,
+                params_dtype=torch.bfloat16,
+                quant_config=quant_config,
+                enable_eplb=True,
+                prefix="sm107_eplb",
+            )
+        experts = moe.routed_experts
+        if nvfp4:
+            packed, g1, g2 = _local_expert_nvfp4_weights(
+                geometry, rank, num_local, device
+            )
+            w13, w2, s13, s2 = packed.w13, packed.w2, packed.w13_scale, packed.w2_scale
+            experts.w13_weight_scale_2.copy_(g1[:, None])
+            experts.w2_weight_scale_2.copy_(g2)
+            experts.w13_input_scale.fill_(1 / 8)
+            experts.w2_input_scale.fill_(1 / 16)
+        else:
+            w13, w2, s13, s2 = _local_expert_mxfp4_weights(
+                geometry, rank, num_local, device
+            )
+        experts.w13_weight.copy_(w13)
+        experts.w2_weight.copy_(w2)
+        experts.w13_weight_scale.copy_(s13)
+        experts.w2_weight_scale.copy_(s2)
+        experts.quant_method.process_weights_after_loading(experts)
+
+        logical_ids, _ = _routing(geometry, rank, device)
+        logits = torch.full(
+            (NUM_TOKENS_PER_RANK, num_experts), -torch.inf, device=device
+        )
+        logits.scatter_(1, logical_ids.long(), 0.0)
+        hidden_states = _hidden_states(geometry, device)
+        placement = torch.arange(num_experts).unsqueeze(0)
+        load = torch.zeros_like(placement, dtype=torch.int32, device=device)
+        state = moe.eplb_state
+        assert state is not None
+        state.should_record_tensor = torch.tensor(False, device=device)
+        state.num_unpadded_tokens_tensors = [
+            torch.tensor(NUM_TOKENS_PER_RANK, dtype=torch.int32, device=device)
+        ]
+
+        def forward(physical_to_logical: torch.Tensor) -> torch.Tensor:
+            mapping, counts = compute_logical_maps(physical_to_logical, num_experts)
+            moe.set_eplb_state(0, load, mapping.to(device), counts.to(device))
+            with set_forward_context(
+                None,
+                config,
+                num_tokens=NUM_TOKENS_PER_RANK,
+                num_tokens_across_dp=torch.full((world_size,), NUM_TOKENS_PER_RANK),
+            ):
+                return moe(hidden_states, logits).clone()
+
+        before = forward(placement)
+        # Move each logical expert to the next rank, keeping its local slot.
+        migrated = placement.roll(num_local, dims=1)
+        expert_weights = [list(moe.get_expert_weights())]
+        expert_buffer = [torch.empty_like(weight) for weight in expert_weights[0]]
+        eplb_group = get_eplb_group()
+        communicator = create_eplb_communicator(
+            group_coordinator=eplb_group,
+            backend="torch_nccl",
+            expert_weights=expert_weights,
+            expert_buffer=expert_buffer,
+        )
+        rearrange_expert_weights_inplace(
+            placement,
+            migrated,
+            expert_weights,
+            expert_buffer,
+            eplb_group.cpu_group,
+            communicator,
+        )
+        after = forward(migrated)
+        assert torch.count_nonzero(before).item() == logical_ids.numel()
+        torch.testing.assert_close(after, before, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(107),
+    reason="The SM107 CuTeDSL megakernel requires SM107",
+)
+@pytest.mark.parametrize("nvfp4", [True, False], ids=["nvfp4", "mxfp4"])
+def test_sm107_cutedsl_preserves_output_across_eplb_migration(monkeypatch, nvfp4):
+    """Route to the same logical experts after EPLB moves them across ranks."""
+    pytest.importorskip("flashinfer.moe_ep")
+    if torch.accelerator.device_count() < 2:
+        pytest.skip("Need at least two GPUs")
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_107a")
+    distributed_run(_sm107_eplb_migration, 2, nvfp4)
 
 
 @pytest.mark.parametrize(
