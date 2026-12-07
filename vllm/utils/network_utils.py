@@ -291,6 +291,12 @@ def split_zmq_path(path: str) -> tuple[str, str, str]:
     scheme = parsed.scheme
     host = parsed.hostname or ""
     port = "" if parsed.port is None else str(parsed.port)
+    if scheme == "tcp" and not port:
+        # urllib3 < 2 parses port 0 (ephemeral, used by the tcp://host:0
+        # placeholders) as no port.
+        _, sep, raw_port = path.rpartition(":")
+        if sep and raw_port.isdigit() and int(raw_port) == 0:
+            port = "0"
     if host.startswith("[") and host.endswith("]"):
         host = host[1:-1]  # Remove brackets for IPv6 address
 
