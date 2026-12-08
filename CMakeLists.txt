@@ -583,6 +583,10 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       13.0: 12.0f # overrides 12.0a 12.1a
     )
     set(SM90_PLUS_ARCHS 12.0: 9.0a ${SM100_ARCHS} ${SM120_ARCHS})
+    # CUTLASS 4.7.1 needs the SM100 family image on Rubin.
+    # Restore 10.7f here once the updated CUTLASS kernels are tested on Rubin.
+    set(CUTLASS_SM100_ARCHS ${SM100_ARCHS})
+    list(REMOVE_ITEM CUTLASS_SM100_ARCHS 10.7f)
 
     #
     # Machete kernels (Hopper only)
@@ -722,7 +726,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   )
 
   optional_cuda_sources(scaled_mm_c3x_sm100
-    ARCHS ${SM100_ARCHS}
+    ARCHS ${CUTLASS_SM100_ARCHS}
     SRCS
       "csrc/quantization/w8a8/cutlass/scaled_mm_c3x_sm100.cu"
       "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm100_fp8.cu"
@@ -746,14 +750,14 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   )
 
   optional_cuda_sources(grouped_mm_c3x_sm100
-    ARCHS ${SM100_ARCHS}
+    ARCHS ${CUTLASS_SM100_ARCHS}
     SRCS "csrc/quantization/w8a8/cutlass/moe/grouped_mm_c3x_sm100.cu"
     DEFINES ENABLE_CUTLASS_MOE_SM100=1
   )
 
   # moe_data.cu is used by all CUTLASS MoE kernels.
   optional_cuda_sources(moe_data
-    ARCHS 12.3: 9.0a ${SM100_ARCHS} ${SM120_ARCHS}
+    ARCHS 12.3: 9.0a ${CUTLASS_SM100_ARCHS} ${SM120_ARCHS}
     SRCS "csrc/quantization/w8a8/cutlass/moe/moe_data.cu"
   )
 
@@ -779,7 +783,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   # SM10x/11x FP4 kernels. MXFP4 experts quantization is only built here, and
   # only as unsupported stubs before CUDA 12.9.
   optional_cuda_sources(nvfp4_mxfp4_sm100
-    ARCHS ${SM100_ARCHS}
+    ARCHS ${CUTLASS_SM100_ARCHS}
     SRCS
       "csrc/quantization/fp4/nvfp4_quant_kernels.cu"
       "csrc/quantization/fp4/activation_nvfp4_quant_fusion_kernels.cu"
@@ -803,7 +807,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 
   # Runtime dispatch is gated in vllm/v1/attention/backends/mla/cutlass_mla.py.
   optional_cuda_sources(cutlass_mla
-    ARCHS ${SM100_ARCHS}
+    ARCHS ${CUTLASS_SM100_ARCHS}
     SRCS "csrc/attention/mla/sm100_cutlass_mla_kernel.cu"
     INCLUDE_DIRECTORIES
       "${CUTLASS_DIR}/examples/77_blackwell_fmha"
@@ -1019,7 +1023,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
   if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
     # Native FP32 warp-max reduction requires the Blackwell family target.
     list(TRANSFORM MUSE_SPARK_ROUTING_ARCHS
-      REPLACE "^10[.]0([+]PTX)?$" "10.0f")
+      REPLACE "^10[.](0|7[af]?)([+]PTX)?$" "10.0f")
+    list(REMOVE_DUPLICATES MUSE_SPARK_ROUTING_ARCHS)
   endif()
   set_gencode_flags_for_srcs(
     SRCS "csrc/moe/muse_spark_routing.cu"
