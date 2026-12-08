@@ -409,6 +409,10 @@ class NixlEplbCommunicator(EplbCommunicator):
         self._init_step("send meta", self._exchange_remote_send_meta)
 
     @property
+    def has_pending_transfers(self) -> bool:
+        return bool(self._xfer_entries)
+
+    @property
     def needs_profile_buffer_reservation(self) -> bool:
         return False
 
@@ -507,8 +511,10 @@ class NixlEplbCommunicator(EplbCommunicator):
         local_h, remote_h, xfer_h = self._create_peer_xfer(
             src_rank, local_descs, remote_descs
         )
-        self._nixl_wrapper.transfer(xfer_h)
+        # Guard partial NIXL transfers by retaining the handle even if posting
+        # raises. The worker cannot assume its registered buffers are idle.
         self._xfer_entries.append((local_h, remote_h, xfer_h))
+        self._nixl_wrapper.transfer(xfer_h)
 
     def _init_remote_agents(self) -> None:
         local_metadata = self._nixl_wrapper.get_agent_metadata()

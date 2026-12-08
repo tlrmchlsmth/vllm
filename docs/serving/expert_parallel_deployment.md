@@ -524,5 +524,6 @@ endpoint is no longer registered.
 
 With EPLB enabled, an async EPLB worker error is also a fault. `retry` resumes
 rebalancing unless an earlier `scale_down` disabled it. A failed EPLB policy
-process is not restarted: the fault returns at each rearrangement until the
-deployment restarts.
+process or an interrupted NIXL transfer that leaves pending reads stops the
+async worker. In either case, the fault returns at each rearrangement until
+the deployment restarts.

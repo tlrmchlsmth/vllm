@@ -46,8 +46,12 @@ SCALE_DOWN_DEADLINE_S = 20
 # VLLM_FT_TEST_INJECT_FAULT.
 _FAULT_INJECT_SITECUSTOMIZE = """\
 import builtins
+import itertools
 import os
 import sys
+import threading
+import time
+from pathlib import Path
 
 _SPEC = os.environ.get("VLLM_FT_TEST_INJECT_FAULT")
 _MODULE = "vllm.v1.worker.gpu.dp_utils"
@@ -84,23 +88,80 @@ if _SPEC:
         setattr(m, _ATTR, _wrapped)
 
     def _patch_eplb(m):
-        # The worker waits on this event until the main thread has applied a
-        # layer. Raising here fails the worker within one layer of arming; a
-        # cycle start can be a whole rebalance away.
+        cycles = itertools.count()
+        cycle = threading.local()
+        transfer_cycle = m._transfer_cycle
+        all_reduce = m.torch.distributed.all_reduce
+        sync_dir = Path(os.environ["VLLM_FT_TEST_SYNC_DIR"])
+
+        def _transfer_cycle(state, *args, **kwargs):
+            cycle.index = next(cycles)
+            cycle.state = state
+            cycle.epoch = state.ft_reset_epoch
+            cycle.collectives = 0
+            cycle.acknowledged = 0
+            cycle.has_next_layer = (
+                next(iter(state.model_states.values())).model.num_moe_layers > 1
+            )
+            try:
+                return transfer_cycle(state, *args, **kwargs)
+            finally:
+                del cycle.index
+                del cycle.state
+
+        def _peer_posted():
+            return sync_dir / ("peer-posted-%d" % cycle.index)
+
+        def _all_reduce(tensor, *args, **kwargs):
+            if (
+                hasattr(cycle, "index")
+                and kwargs.get("group") is m.get_eplb_group().cpu_group
+                and tensor.numel() == 2
+            ):
+                cycle.collectives += 1
+                # Force the peer collective: signal after Gloo posts layer 1.
+                if cycle.collectives == 2 and m.get_eplb_group().rank_in_group != _RANK:
+                    work = all_reduce(tensor, *args, **kwargs, async_op=True)
+                    _peer_posted().touch()
+                    try:
+                        work.wait()
+                    except RuntimeError:
+                        if (sync_dir / "async-eplb-fault-injected").exists():
+                            # Hold the peer error until this rank has reset EPLB.
+                            deadline = time.monotonic() + 120
+                            while cycle.state.ft_reset_epoch == cycle.epoch:
+                                if time.monotonic() >= deadline:
+                                    raise TimeoutError("EPLB peer did not reset")
+                                time.sleep(0.01)
+                            (sync_dir / "peer-error-after-reset").touch()
+                        raise
+                    return
+            return all_reduce(tensor, *args, **kwargs)
+
         class _FaultingEvent(m.CpuGpuEvent):
             def wait(self, *args, **kwargs):
                 applied = super().wait(*args, **kwargs)
-                rank = m.get_eplb_group().device_group.rank()
+                if not applied:
+                    return applied
                 if (
-                    applied
-                    and _TARGET == "async_eplb"
-                    and rank == _RANK
+                    cycle.acknowledged == 0
+                    and cycle.has_next_layer
+                    and m.get_eplb_group().rank_in_group == _RANK
                     and _ARMED[0]
                 ):
                     _ARMED[0] = False
+                    deadline = time.monotonic() + 15
+                    while not _peer_posted().exists():
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("EPLB peer did not post layer 1")
+                        time.sleep(0.01)
+                    (sync_dir / "async-eplb-fault-injected").touch()
                     raise RuntimeError("FT test fault injection (rank=%d)" % _RANK)
+                cycle.acknowledged += 1
                 return applied
 
+        m._transfer_cycle = _transfer_cycle
+        m.torch.distributed.all_reduce = _all_reduce
         m.CpuGpuEvent = _FaultingEvent
 
     _real_import = builtins.__import__
@@ -119,8 +180,10 @@ if _SPEC:
             _patch(m)
         e = sys.modules.get(_EPLB_MODULE)
         if (
-            e is not None
+            _TARGET == "async_eplb"
+            and e is not None
             and hasattr(e, "CpuGpuEvent")
+            and hasattr(e, "_transfer_cycle")
             and not getattr(e, "_ft_patched", False)
         ):
             e._ft_patched = True
@@ -157,6 +220,7 @@ def _install_fault_injection(
         str(site_dir) + (os.pathsep + existing if existing else ""),
     )
     monkeypatch.setenv("VLLM_FT_TEST_INJECT_FAULT", f"rank={rank},target={target}")
+    monkeypatch.setenv("VLLM_FT_TEST_SYNC_DIR", str(site_dir))
     monkeypatch.setenv("VLLM_SERVER_DEV_MODE", "1")
 
 
@@ -425,9 +489,9 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path, target):
     EOS is ignored so the stream must reach its fixed token count.
 
     With `target="async_eplb"` the fault is raised in rank 1's async EPLB
-    worker between two layer transfers instead, so rank 0's worker blocks in
-    the next layer's collective until it times out. Whether that error lands
-    before or after retry, it must not fault the recovered engine.
+    worker after the first layer acknowledgement, once rank 0 has posted the
+    next layer's collective. Rank 0 reports the collective error after resetting
+    EPLB, so the test exercises a late failure from a pre-retry rearrangement.
     """
     _install_fault_injection(monkeypatch, tmp_path, rank=1, target=target)
     dp_size = 2
@@ -496,6 +560,8 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path, target):
 
         # The rank that raised carries the fault info from its own exception.
         assert faulted[faulted_rank].get("fault_info"), faulted[faulted_rank]
+        if target == "async_eplb":
+            assert (tmp_path / "ft_inject" / "async-eplb-fault-injected").exists()
 
         # 4. retry every engine.
         round_id = str(uuid.uuid4())
@@ -504,6 +570,12 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path, target):
 
         # 5. Recovery completes: every engine returns to healthy and serves again.
         _assert_serving_and_healthy(list(servers_by_rank.values()))
+        if target == "async_eplb":
+            marker = tmp_path / "ft_inject" / "peer-error-after-reset"
+            deadline = time.monotonic() + CPU_DISTRIBUTED_TIMEOUT_S + 5
+            while not marker.exists():
+                assert time.monotonic() < deadline, "peer collective did not fail"
+                time.sleep(0.01)
 
         # The stalled stream must complete without lost or duplicated tokens.
         # Async EPLB can commit a layer on every step, which slows the stream,
