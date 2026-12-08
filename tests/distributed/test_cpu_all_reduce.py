@@ -75,14 +75,25 @@ def _worker(rank: int, world_size: int, port: int, stateless_port: int):
     torch.testing.assert_close(t, expected, rtol=0, atol=0)
 
     # The DP state sync all-gathers per-rank scheduler state in the same reduce.
-    has_unfinished, pause_consensus, states = ParallelConfig().sync_dp_state(
+    config = ParallelConfig()
+    has_unfinished, pause_consensus, keep_running, states = config.sync_dp_state(
         stateless_pg,
         has_unfinished=rank == 0,
         pending_pause=True,
         scheduler_state=[rank + 0.1, -rank / 3],
     )
-    assert has_unfinished and pause_consensus
+    assert has_unfinished and pause_consensus and not keep_running
     assert states == [[r + 0.1, -r / 3] for r in range(world_size)]
+
+    # DP shutdown consensus: one survivor keeps the group stepping until it
+    # shuts down too, even though the group has no unfinished requests.
+    for last_rank_serving in (True, False):
+        assert config.sync_dp_state(
+            stateless_pg,
+            has_unfinished=False,
+            pending_pause=False,
+            keep_running=rank == 0 and last_rank_serving,
+        ) == (False, False, last_rank_serving, None)
 
     dist.destroy_process_group()
 
@@ -90,6 +101,7 @@ def _worker(rank: int, world_size: int, port: int, stateless_port: int):
 # Non-power-of-two sizes exercise the cross-block exchange.
 @pytest.mark.parametrize("world_size", [2, 3, 4, 6, 8, 9, 12])
 def test_cpu_all_reduce(world_size: int):
+    """Verify Gloo reductions, including DP shutdown consensus."""
     mp.spawn(
         _worker,
         args=(world_size, get_open_port(), get_open_port()),

@@ -1099,14 +1099,18 @@ class ParallelConfig:
         has_unfinished: bool,
         pending_pause: bool,
         scheduler_state: Sequence[float] | None = None,
-    ) -> tuple[bool, bool, list[list[float]] | None]:
+        *,
+        keep_running: bool = False,
+    ) -> tuple[bool, bool, bool, list[list[float]] | None]:
         """Combined all-reduce for DP state synchronization.
 
-        Uses a single SUM all-reduce on a 2-element tensor:
+        Uses a single SUM all-reduce on a 3-element tensor:
           `[0]` = 1 if this rank has unfinished work, else 0.
                 SUM > 0 ≡ logical OR across ranks -> any rank has work.
           `[1]` = 1 if this rank has a pending pause request, else 0.
                 SUM == dp_size ≡ all ranks reached pause consensus.
+          `[2]` = DP shutdown consensus vote. After scale-down, SUM > 0
+                means some survivor is still serving, even if no work is queued.
 
         has_unfinished_global is true if any rank has unfinished work,
         or if some ranks are waiting for a pause consensus.
@@ -1117,33 +1121,40 @@ class ParallelConfig:
         rank must pass a sequence of the same length.
 
         Returns:
-            (has_unfinished_global, pause_consensus, scheduler_states), where
-            scheduler_states holds every rank's `scheduler_state` in rank
-            order, or is None when not given.
+            (has_unfinished_global, pause_consensus, keep_running_global,
+            scheduler_states), where scheduler_states holds every rank's
+            `scheduler_state` in rank order, or is None when not given.
 
         """
         dp_size = dp_group.size()
         if scheduler_state is None:
             tensor = torch.tensor(
-                [int(has_unfinished), int(pending_pause)],
+                [int(has_unfinished), int(pending_pause), int(keep_running)],
                 dtype=torch.int32,
                 device="cpu",
             )
         else:
             n = len(scheduler_state)
-            buf = [0.0] * (2 + dp_size * n)
+            buf = [0.0] * (3 + dp_size * n)
             buf[0] = float(has_unfinished)
             buf[1] = float(pending_pause)
-            start = 2 + dp_group.rank() * n
+            buf[2] = float(keep_running)
+            start = 3 + dp_group.rank() * n
             buf[start : start + n] = scheduler_state
             tensor = torch.tensor(buf, dtype=torch.float64, device="cpu")
         cpu_all_reduce_(tensor, dp_group, timeout=self.cpu_distributed_timeout)
         scheduler_states = (
-            None if scheduler_state is None else tensor[2:].view(dp_size, n).tolist()
+            None if scheduler_state is None else tensor[3:].view(dp_size, n).tolist()
         )
         pause_count = int(tensor[1].item())
         has_unfinished_global = tensor[0].item() > 0 or pause_count % dp_size != 0
-        return has_unfinished_global, pause_count == dp_size, scheduler_states
+        keep_running_global = tensor[2].item() > 0
+        return (
+            has_unfinished_global,
+            pause_count == dp_size,
+            keep_running_global,
+            scheduler_states,
+        )
 
     @staticmethod
     def sync_kv_cache_memory_size(dp_group: ProcessGroup, kv_cache_memory: int) -> int:

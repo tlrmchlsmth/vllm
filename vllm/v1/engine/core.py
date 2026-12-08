@@ -2999,12 +2999,19 @@ class DPEngineCoreProc(EngineCoreProc):
         ):
             return True
 
-        has_unfinished, pause_consensus, scheduler_states = (
+        # DP shutdown consensus: after scale-down, keep all survivors in
+        # lockstep while any rank is still serving, even if this rank got SIGTERM.
+        has_unfinished, pause_consensus, keep_running, scheduler_states = (
             self.vllm_config.parallel_config.sync_dp_state(
                 self.dp_group,
                 has_unfinished=local_unfinished,
                 pending_pause=self.pending_pause,
                 scheduler_state=scheduler_state,
+                keep_running=(
+                    self.enable_fault_tolerance
+                    and self.ft_sentinel.coordinator_disabled
+                    and self.is_running()
+                ),
             )
         )
         if scheduler_states is not None:
@@ -3016,15 +3023,8 @@ class DPEngineCoreProc(EngineCoreProc):
             self.ignore_start_dp_wave = True
             self.pending_pause = False
             logger.debug("DP pause consensus reached, ignoring START_DP_WAVE.")
-        elif (
-            self.enable_fault_tolerance
-            and self.ft_sentinel.coordinator_disabled
-            and self.is_running()
-        ):
-            # Keep stepping without a coordinator while serving.
-            return True
 
-        return has_unfinished
+        return has_unfinished or (keep_running and not pause_consensus)
 
     def reinitialize_distributed(
         self, reconfig_request: ReconfigureDistributedRequest

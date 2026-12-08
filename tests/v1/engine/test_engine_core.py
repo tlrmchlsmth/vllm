@@ -739,7 +739,10 @@ def test_encoder_instance_zero_kv_cache(
 
 
 def _cadenced_dp_engine_core(
-    monkeypatch, results: list[tuple[bool, bool]], dp_sync_interval: int = 32
+    monkeypatch,
+    results: list[tuple[bool, bool]],
+    dp_sync_interval: int = 32,
+    peer_serving: bool = False,
 ):
     """A bare DPEngineCoreProc whose all-reduce is scripted by `results`;
     returns the core and the step numbers at which the all-reduce ran."""
@@ -754,9 +757,11 @@ def _cadenced_dp_engine_core(
     core.scheduler = MagicMock(**{"collect_dp_state.return_value": None})
     synced: list[int] = []
 
-    def scripted_sync(dp_group, has_unfinished, pending_pause, scheduler_state=None):
+    def scripted_sync(
+        dp_group, has_unfinished, pending_pause, scheduler_state=None, *, keep_running
+    ):
         synced.append(core.step_counter)
-        return *results.pop(0), None
+        return *results.pop(0), keep_running or peer_serving, None
 
     monkeypatch.setattr(ParallelConfig, "sync_dp_state", staticmethod(scripted_sync))
     return core, synced
@@ -795,17 +800,20 @@ def test_dp_sync_interval_idle_pause_consensus_on_first_step(monkeypatch):
 
 @pytest.mark.parametrize("shutdown_state", list(EngineShutdownState))
 @pytest.mark.parametrize("has_unfinished", [False, True])
-def test_ft_scale_down_stops_idle_batches_on_shutdown(
-    monkeypatch, shutdown_state, has_unfinished
+@pytest.mark.parametrize("peer_serving", [False, True])
+def test_ft_scale_down_requires_dp_shutdown_consensus(
+    monkeypatch, shutdown_state, has_unfinished, peer_serving
 ):
-    """Shutdown stops idle batches but still waits for other ranks' requests."""
-    core, _ = _cadenced_dp_engine_core(monkeypatch, [(has_unfinished, False)])
+    """A signaled rank keeps stepping until peers shut down and work drains."""
+    core, _ = _cadenced_dp_engine_core(
+        monkeypatch, [(has_unfinished, False)], peer_serving=peer_serving
+    )
     core.enable_fault_tolerance = True
     core.ft_sentinel = MagicMock(coordinator_disabled=True)
     core.shutdown_state = shutdown_state
 
     assert core._has_global_unfinished_reqs(False) is (
-        shutdown_state == EngineShutdownState.RUNNING or has_unfinished
+        shutdown_state == EngineShutdownState.RUNNING or peer_serving or has_unfinished
     )
 
 
@@ -817,10 +825,13 @@ def test_scheduler_dp_state_syncs_every_step(monkeypatch):
     states = [[4.0] * 3, [1.0, 2.0, 3.0]]
     results = [True, True, False]
 
-    def scripted_sync(dp_group, has_unfinished, pending_pause, scheduler_state=None):
+    def scripted_sync(
+        dp_group, has_unfinished, pending_pause, scheduler_state=None, *, keep_running
+    ):
         assert (has_unfinished, pending_pause) == (True, False)
+        assert not keep_running
         assert scheduler_state == [1.0, 2.0, 3.0]
-        return results.pop(0), False, states
+        return results.pop(0), False, False, states
 
     monkeypatch.setattr(ParallelConfig, "sync_dp_state", staticmethod(scripted_sync))
     for expected in (True, True, False):
