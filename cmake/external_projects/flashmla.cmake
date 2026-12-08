@@ -53,11 +53,12 @@ install(FILES "${FLASHMLA_VENDOR_DIR}/flash_mla_interface.py"
 # sm90a
 
 # CUDA 12.9 introduced the family-specific targets (10.0f).
+# The pinned CUTLASS submodule needs the SM100 family image on Rubin.
+# Restore 10.7f once the updated submodule is tested on Rubin.
 cuda_archs_for_compiler(FLASH_MLA_ARCHS "${CUDA_ARCHS}"
     12.3: 9.0a
     12.8: 10.0a
     12.9: 10.0f # overrides 10.0a
-    13.4: 10.7f
 )
 if(FLASH_MLA_ARCHS)
     message(STATUS "FlashMLA CUDA architectures: ${FLASH_MLA_ARCHS}")
