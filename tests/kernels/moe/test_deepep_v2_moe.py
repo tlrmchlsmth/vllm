@@ -477,15 +477,16 @@ def _deep_ep_v2_moe(
 
                     dg.prepare_expanded_deepgemm_input = unexpected_prepare
 
-                    # Padding rows of the expert output stay unwritten, so
-                    # combine must not read them.
                     expert_apply = fused_experts.apply
 
-                    def apply_on_nan_output(output, *args, **kwargs):
-                        output.fill_(float("nan"))
-                        return expert_apply(output, *args, **kwargs)
+                    def apply_with_poisoned_padding(output, *, topk_ids, **kwargs):
+                        result = expert_apply(output, topk_ids=topk_ids, **kwargs)
+                        # Poison padding after GEMM2 because tile stores can
+                        # overwrite padding before DeepEP combine reads output.
+                        output.masked_fill_(topk_ids < 0, float("nan"))
+                        return result
 
-                    fused_experts.apply = apply_on_nan_output
+                    fused_experts.apply = apply_with_poisoned_padding
 
         def apply():
             return mk_kernel.apply(
