@@ -578,7 +578,7 @@ async fn serve(
         .as_ref()
         .filter(|tls| tls.enable_ssl_refresh)
         .zip(tls_config.as_ref())
-        .map(|(tls, http)| {
+        .and_then(|(tls, http)| {
             let grpc = grpc_setup.as_ref().and_then(|(_, _, _, tls, _)| tls.clone());
             spawn_cert_reloader(tls.clone(), http.clone(), grpc)
         });

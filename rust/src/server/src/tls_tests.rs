@@ -801,7 +801,8 @@ async fn watcher_reloads_the_certificate_when_files_change() {
     let tls = server_tls(&certs, 0);
     let cell = ReloadableTls::new(tls::build_server_config(&tls).expect("build context"));
     let (addr, shutdown) = spawn_reloadable_server(cell.clone()).await;
-    let _reloader = tls_reload::spawn_cert_reloader(tls.clone(), cell.clone(), None);
+    let _reloader = tls_reload::spawn_cert_reloader(tls.clone(), cell.clone(), None)
+        .expect("registered watcher");
     let before = served_cert_der(&certs, &addr).await;
 
     rotate_cert_files(&certs);
@@ -855,7 +856,8 @@ async fn watcher_reloads_across_atomic_symlink_swap() {
     };
     let cell = ReloadableTls::new(tls::build_server_config(&tls).expect("build context"));
     let (addr, shutdown) = spawn_reloadable_server(cell.clone()).await;
-    let _reloader = tls_reload::spawn_cert_reloader(tls.clone(), cell.clone(), None);
+    let _reloader = tls_reload::spawn_cert_reloader(tls.clone(), cell.clone(), None)
+        .expect("registered watcher");
     let before = served_cert_der(&certs, &addr).await;
 
     // Stage the new cert in ..v2, then atomically swap ..data -> ..v2.

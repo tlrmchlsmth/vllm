@@ -60,17 +60,13 @@ where
     }
 }
 
-/// Spawn the certificate watcher; dropping the returned handle (on shutdown)
-/// aborts it.
+/// Register the certificate watcher and reconcile TLS before serving. Dropping
+/// the returned handle (on shutdown) aborts the watcher task.
 pub(crate) fn spawn_cert_reloader(
     tls: TlsConfig,
     http: ReloadableTls,
     grpc: Option<ReloadableTls>,
-) -> AbortOnDropHandle<()> {
-    AbortOnDropHandle::new(tokio::spawn(run(tls, http, grpc)))
-}
-
-async fn run(tls: TlsConfig, http: ReloadableTls, grpc: Option<ReloadableTls>) {
+) -> Option<AbortOnDropHandle<()>> {
     let files = watched_files(&tls);
     let dirs = watched_dirs(&files);
 
@@ -83,7 +79,7 @@ async fn run(tls: TlsConfig, http: ReloadableTls, grpc: Option<ReloadableTls>) {
         Ok(watcher) => watcher,
         Err(err) => {
             warn!(error = %err, "failed to start the SSL certificate watcher; hot-reload disabled");
-            return;
+            return None;
         }
     };
     let mut watching = false;
@@ -97,28 +93,35 @@ async fn run(tls: TlsConfig, http: ReloadableTls, grpc: Option<ReloadableTls>) {
     }
     if !watching {
         warn!("no SSL certificate directory could be watched; hot-reload is inactive");
-        return;
+        return None;
     }
     info!(?files, "watching SSL certificate files for changes");
 
-    // Any event triggers a whole-context rebuild, so we never inspect which file changed.
-    while let Some(item) = rx.recv().await {
-        log_watch_error(&item);
-        // Coalesce the burst a rotation emits into one reload.
-        let ceiling = tokio::time::sleep(DEBOUNCE);
-        tokio::pin!(ceiling);
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep(STEP) => break,
-                _ = &mut ceiling => break,
-                item = rx.recv() => match item {
-                    Some(item) => log_watch_error(&item),
-                    None => return,
-                },
+    // Reconcile TLS after registering watches: model loading may have spanned
+    // a rotation, and subsequent changes are now queued for the watcher task.
+    reload(&tls, &http, grpc.as_ref());
+
+    Some(AbortOnDropHandle::new(tokio::spawn(async move {
+        let _watcher = watcher;
+        // Any event triggers a whole-context rebuild, so we never inspect which file changed.
+        while let Some(item) = rx.recv().await {
+            log_watch_error(&item);
+            // Coalesce the burst a rotation emits into one reload.
+            let ceiling = tokio::time::sleep(DEBOUNCE);
+            tokio::pin!(ceiling);
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(STEP) => break,
+                    _ = &mut ceiling => break,
+                    item = rx.recv() => match item {
+                        Some(item) => log_watch_error(&item),
+                        None => return,
+                    },
+                }
             }
+            reload(&tls, &http, grpc.as_ref());
         }
-        reload(&tls, &http, grpc.as_ref());
-    }
+    })))
 }
 
 /// Log a watcher-reported error (e.g. inotify overflow) instead of dropping it.
@@ -178,4 +181,35 @@ fn watched_dirs(files: &[PathBuf]) -> Vec<PathBuf> {
     dirs.sort();
     dirs.dedup();
     dirs
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use openssl::x509::X509;
+
+    use super::*;
+    use crate::tls_tests::{TestCerts, server_tls};
+
+    #[tokio::test]
+    async fn reconcile_tls_after_registering_watches() {
+        let certs = TestCerts::generate();
+        let tls = server_tls(&certs, 0);
+        let http = ReloadableTls::new(tls::build_server_config(&tls).unwrap());
+        let grpc = ReloadableTls::new(tls::build_grpc_server_config(&tls).unwrap());
+        let rotated = certs.path("server_chain.pem");
+        let expected = X509::from_pem(&fs::read(&rotated).unwrap()).unwrap();
+        fs::copy(rotated, certs.path("server.pem")).unwrap();
+        fs::copy(certs.path("server_chain.key"), certs.path("server.key")).unwrap();
+
+        let _watcher = spawn_cert_reloader(tls, http.clone(), Some(grpc.clone())).unwrap();
+
+        for cell in [http, grpc] {
+            assert_eq!(
+                cell.0.load().certificate().unwrap().to_der().unwrap(),
+                expected.to_der().unwrap()
+            );
+        }
+    }
 }

@@ -309,7 +309,7 @@ pub async fn serve_render(
         .as_ref()
         .filter(|tls| tls.enable_ssl_refresh)
         .zip(tls_config.as_ref())
-        .map(|(tls, http)| spawn_cert_reloader(tls.clone(), http.clone(), None));
+        .and_then(|(tls, http)| spawn_cert_reloader(tls.clone(), http.clone(), None));
     let listener = match tls_config {
         Some(context) => MaybeTlsListener::tls(listener, context),
         None => MaybeTlsListener::plain(listener),
