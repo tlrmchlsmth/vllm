@@ -15,13 +15,14 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
 use auto_enums::enum_derive;
+use openssl::ssl::SslContext;
 use socket2::Socket;
 use tls_listener::{AsyncAccept, AsyncListener};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tonic::transport::server::{Connected, TcpConnectInfo};
 use tracing::trace;
 
-use crate::tls_reload::ReloadableTls;
+use crate::tls_reload::{ReloadableTls, TlsAcceptor};
 use crate::{HttpListenerMode, tls};
 
 /// Runtime listener type used by the OpenAI-compatible HTTP or gRPC server,
@@ -187,7 +188,8 @@ impl AsyncListener for Listener {
 /// A listener that may be either a plain TCP/UDS listener or a TLS listener over it.
 pub enum MaybeTlsListener {
     Plain(Listener),
-    Tls(tls_listener::TlsListener<Listener, ReloadableTls>),
+    Tls(tls_listener::TlsListener<Listener, SslContext>),
+    ReloadableTls(tls_listener::TlsListener<Listener, ReloadableTls>),
 }
 
 impl MaybeTlsListener {
@@ -196,14 +198,22 @@ impl MaybeTlsListener {
         Self::Plain(listener)
     }
 
-    /// Create a TLS listener over the given plain listener, reading its
-    /// certificate from a swappable cell so it can be hot-reloaded.
-    pub fn tls(listener: Listener, acceptor: ReloadableTls) -> Self {
-        Self::Tls(
-            tls_listener::builder(acceptor)
-                .handshake_timeout(tls::TLS_HANDSHAKE_TIMEOUT)
-                .listen(listener),
-        )
+    /// Create a TLS listener over the given plain listener.
+    pub fn tls(listener: Listener, acceptor: TlsAcceptor) -> Self {
+        // Keep a fixed TLS acceptor when refresh is disabled, so the handshakes
+        // can use SslContext directly without loading from the swappable cell.
+        match acceptor {
+            TlsAcceptor::Fixed(context) => Self::Tls(
+                tls_listener::builder(context)
+                    .handshake_timeout(tls::TLS_HANDSHAKE_TIMEOUT)
+                    .listen(listener),
+            ),
+            TlsAcceptor::Reloadable(cell) => Self::ReloadableTls(
+                tls_listener::builder(cell)
+                    .handshake_timeout(tls::TLS_HANDSHAKE_TIMEOUT)
+                    .listen(listener),
+            ),
+        }
     }
 }
 
@@ -230,6 +240,10 @@ impl axum::serve::Listener for MaybeTlsListener {
                 let (io, addr) = axum::serve::Listener::accept(tls_listener).await;
                 (MaybeTlsStream::Tls(io), addr)
             }
+            Self::ReloadableTls(tls_listener) => {
+                let (io, addr) = axum::serve::Listener::accept(tls_listener).await;
+                (MaybeTlsStream::Tls(io), addr)
+            }
         }
     }
 
@@ -237,6 +251,7 @@ impl axum::serve::Listener for MaybeTlsListener {
         match self {
             Self::Plain(listener) => listener.local_addr(),
             Self::Tls(tls_listener) => tls_listener.local_addr(),
+            Self::ReloadableTls(tls_listener) => tls_listener.local_addr(),
         }
     }
 }
@@ -265,6 +280,12 @@ impl futures::Stream for MaybeTlsListener {
                 Poll::Ready(Some(Ok(MaybeTlsStream::Plain(io))))
             }
             Self::Tls(tls_listener) => {
+                let tls_listener = Pin::new(tls_listener);
+                let (io, _) =
+                    ready!(tls_listener.poll_accept(cx)).map_err(std::io::Error::other)?;
+                Poll::Ready(Some(Ok(MaybeTlsStream::Tls(io))))
+            }
+            Self::ReloadableTls(tls_listener) => {
                 let tls_listener = Pin::new(tls_listener);
                 let (io, _) =
                     ready!(tls_listener.poll_accept(cx)).map_err(std::io::Error::other)?;

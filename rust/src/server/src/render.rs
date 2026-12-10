@@ -22,7 +22,7 @@ use vllm_text::backend::hf::{HfOverrides, HfToken, ModelSource};
 use crate::lora::{LoraModelResolution, check_lora_module};
 use crate::model_names::ServedModelNames;
 use crate::state::AppState;
-use crate::tls_reload::{ReloadableTls, spawn_cert_reloader};
+use crate::tls_reload::{TlsAcceptor, spawn_cert_reloader};
 use crate::{
     HttpListenerMode, LoraModulePath, ReasoningEffort, TlsConfig,
     listener::{Listener, MaybeTlsListener},
@@ -280,13 +280,14 @@ pub async fn serve_render(
     shutdown: CancellationToken,
 ) -> Result<()> {
     config.validate(&registry).context("invalid render server configuration")?;
+    // Keep a fixed TLS acceptor when refresh is disabled, as in serve.
     let tls_config = config
         .tls
         .as_ref()
         .map(tls::build_server_config)
         .transpose()
         .context("invalid TLS configuration")?
-        .map(ReloadableTls::new);
+        .map(|context| TlsAcceptor::new(context, config.tls.as_ref()));
     let state = tokio::select! {
         result = build_state(&config, &registry) => result?,
         _ = shutdown.cancelled() => return Ok(()),
@@ -307,8 +308,7 @@ pub async fn serve_render(
     let _cert_reloader = config
         .tls
         .as_ref()
-        .filter(|tls| tls.enable_ssl_refresh)
-        .zip(tls_config.as_ref())
+        .zip(tls_config.as_ref().and_then(TlsAcceptor::reloadable))
         .map(|(tls, http)| spawn_cert_reloader(tls.clone(), http.clone(), None));
     let listener = match tls_config {
         Some(context) => MaybeTlsListener::tls(listener, context),

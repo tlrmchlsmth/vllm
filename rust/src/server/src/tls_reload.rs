@@ -24,6 +24,30 @@ use tracing::{info, warn};
 use crate::config::TlsConfig;
 use crate::tls;
 
+/// Keep a fixed TLS acceptor when refresh is disabled, avoiding a context
+/// lookup on each handshake for servers that never change certificates.
+pub(crate) enum TlsAcceptor {
+    Fixed(SslContext),
+    Reloadable(ReloadableTls),
+}
+
+impl TlsAcceptor {
+    pub(crate) fn new(context: SslContext, config: Option<&TlsConfig>) -> Self {
+        if config.is_some_and(|tls| tls.enable_ssl_refresh) {
+            Self::Reloadable(ReloadableTls::new(context))
+        } else {
+            Self::Fixed(context)
+        }
+    }
+
+    pub(crate) fn reloadable(&self) -> Option<&ReloadableTls> {
+        match self {
+            Self::Fixed(_) => None,
+            Self::Reloadable(cell) => Some(cell),
+        }
+    }
+}
+
 /// Event-grouping windows mirroring watchfiles' defaults: reload once `STEP`
 /// passes with no new event, but never group longer than `DEBOUNCE` in total.
 const STEP: Duration = Duration::from_millis(50);

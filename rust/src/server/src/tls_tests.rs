@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{HttpListenerMode, TlsConfig};
 use crate::listener::{Listener, MaybeTlsListener};
-use crate::tls_reload::{self, ReloadableTls};
+use crate::tls_reload::{self, ReloadableTls, TlsAcceptor};
 use crate::{ConnectionTimeouts, serve_connections, tls};
 
 // ============================================================================
@@ -292,7 +292,7 @@ async fn spawn_server_with_timeouts(
     let server_shutdown = shutdown.clone();
     tokio::spawn(async move {
         let listener = match server_config {
-            Some(context) => MaybeTlsListener::tls(listener, ReloadableTls::new(context)),
+            Some(context) => MaybeTlsListener::tls(listener, TlsAcceptor::Fixed(context)),
             None => MaybeTlsListener::plain(listener),
         };
         let _ = serve_connections(listener, app, server_shutdown.cancelled_owned(), timeouts).await;
@@ -721,7 +721,7 @@ async fn spawn_reloadable_server(cell: ReloadableTls) -> (String, CancellationTo
     let shutdown = CancellationToken::new();
     let server_shutdown = shutdown.clone();
     tokio::spawn(async move {
-        let listener = MaybeTlsListener::tls(listener, cell);
+        let listener = MaybeTlsListener::tls(listener, TlsAcceptor::Reloadable(cell));
         let _ = serve_connections(
             listener,
             app,

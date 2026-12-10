@@ -75,7 +75,7 @@ use crate::routes::build_router;
 use crate::routes::decisions::NextTokenReads;
 use crate::server_info::ServerInfoSnapshot;
 use crate::state::AppState;
-use crate::tls_reload::{ReloadableTls, spawn_cert_reloader};
+use crate::tls_reload::{TlsAcceptor, spawn_cert_reloader};
 
 /// How often the server PINGs an idle gRPC connection to reap a dead peer;
 /// tonic enables no keepalive by default. 2h matches the gRPC-core default.
@@ -486,7 +486,7 @@ async fn serve(
             .map(tls::build_grpc_server_config)
             .transpose()
             .context("invalid gRPC TLS configuration")?
-            .map(ReloadableTls::new);
+            .map(|context| TlsAcceptor::new(context, config.tls.as_ref()));
         let message_limit = state.api_server_options.request_body_limit_bytes.unwrap_or(usize::MAX);
         let (health_reporter, health_service) = health_reporter();
         // Control and KvEvents drive the engine-core client directly, so they
@@ -572,14 +572,18 @@ async fn serve(
         keep_alive_enabled: !keep_alive_timeout.is_zero(),
     };
 
-    let tls_config = tls_config.map(ReloadableTls::new);
+    // Keep a fixed TLS acceptor when refresh is disabled. Only the reloadable
+    // listeners need to share their contexts with the watcher.
+    let tls_config = tls_config.map(|context| TlsAcceptor::new(context, config.tls.as_ref()));
     let _cert_reloader = config
         .tls
         .as_ref()
-        .filter(|tls| tls.enable_ssl_refresh)
-        .zip(tls_config.as_ref())
+        .zip(tls_config.as_ref().and_then(TlsAcceptor::reloadable))
         .map(|(tls, http)| {
-            let grpc = grpc_setup.as_ref().and_then(|(_, _, _, tls, _)| tls.clone());
+            let grpc = grpc_setup
+                .as_ref()
+                .and_then(|(_, _, _, tls, _)| tls.as_ref()?.reloadable())
+                .cloned();
             spawn_cert_reloader(tls.clone(), http.clone(), grpc)
         });
 
