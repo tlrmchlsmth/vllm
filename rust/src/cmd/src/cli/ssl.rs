@@ -44,6 +44,17 @@ pub struct SslArgs {
     #[arg(long, default_missing_value = "true", num_args = 0..=1)]
     #[serde(default)]
     pub enable_ssl_refresh: bool,
+
+    // Accept SSL refresh off flags on render and serve through their shared
+    // arguments, since render does not run serve's inverse normalization.
+    #[arg(
+        long,
+        alias = "no-enable-ssl-refresh",
+        conflicts_with = "enable_ssl_refresh",
+        hide = true
+    )]
+    #[serde(skip)]
+    disable_ssl_refresh: bool,
 }
 
 impl SslArgs {
@@ -55,7 +66,8 @@ impl SslArgs {
             || self.ssl_ca_certs.is_some()
             || self.ssl_cert_reqs != 0
             || self.ssl_ciphers.is_some();
-        if self.enable_ssl_refresh && !tls_requested {
+        let enable_ssl_refresh = self.enable_ssl_refresh && !self.disable_ssl_refresh;
+        if enable_ssl_refresh && !tls_requested {
             tracing::warn!("--enable-ssl-refresh ignored: no TLS certificate configured");
         }
         tls_requested.then(|| TlsConfig {
@@ -64,7 +76,7 @@ impl SslArgs {
             ca_certs: self.ssl_ca_certs.clone(),
             cert_reqs: self.ssl_cert_reqs,
             ciphers: self.ssl_ciphers.clone(),
-            enable_ssl_refresh: self.enable_ssl_refresh,
+            enable_ssl_refresh,
         })
     }
 }
