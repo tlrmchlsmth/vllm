@@ -14,7 +14,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use notify::{RecursiveMode, Watcher};
+use notify::event::{AccessKind, AccessMode};
+use notify::{EventKind, RecursiveMode, Watcher};
 use openssl::ssl::SslContext;
 use tls_listener::AsyncTls;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -77,9 +78,14 @@ async fn run(tls: TlsConfig, http: ReloadableTls, grpc: Option<ReloadableTls>) {
     // Watch the parent directories: a symlink-swap rotation changes
     // the leaf inode, which a file watch would stop following.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut watcher = match notify::recommended_watcher(move |event| {
-        let _ = tx.send(event);
-    }) {
+    let mut watcher = match notify::recommended_watcher(
+        move |event: notify::Result<notify::Event>| match &event {
+            Ok(event) if !triggers_reload(event.kind) => {}
+            _ => {
+                let _ = tx.send(event);
+            }
+        },
+    ) {
         Ok(watcher) => watcher,
         Err(err) => {
             warn!(error = %err, "failed to start the SSL certificate watcher; hot-reload disabled");
@@ -101,7 +107,7 @@ async fn run(tls: TlsConfig, http: ReloadableTls, grpc: Option<ReloadableTls>) {
     }
     info!(?files, "watching SSL certificate files for changes");
 
-    // Any event triggers a whole-context rebuild, so we never inspect which file changed.
+    // A change triggers a whole-context rebuild, so we never inspect which file changed.
     while let Some(item) = rx.recv().await {
         log_watch_error(&item);
         // Coalesce the burst a rotation emits into one reload.
@@ -119,6 +125,11 @@ async fn run(tls: TlsConfig, http: ReloadableTls, grpc: Option<ReloadableTls>) {
         }
         reload(&tls, &http, grpc.as_ref());
     }
+}
+
+fn triggers_reload(kind: EventKind) -> bool {
+    // Ignore TLS file reads: OpenSSL's own opens would trigger another reload.
+    !kind.is_access() || kind == EventKind::Access(AccessKind::Close(AccessMode::Write))
 }
 
 /// Log a watcher-reported error (e.g. inotify overflow) instead of dropping it.
@@ -178,4 +189,28 @@ fn watched_dirs(files: &[PathBuf]) -> Vec<PathBuf> {
     dirs.sort();
     dirs.dedup();
     dirs
+}
+
+#[cfg(test)]
+mod tests {
+    use notify::event::{ModifyKind, RenameMode};
+
+    use super::*;
+
+    #[test]
+    fn ignore_tls_file_reads_but_keep_close_after_write_and_renames() {
+        for access in [
+            AccessKind::Open(AccessMode::Any),
+            AccessKind::Read,
+            AccessKind::Close(AccessMode::Read),
+        ] {
+            assert!(!triggers_reload(EventKind::Access(access)));
+        }
+        assert!(triggers_reload(EventKind::Access(AccessKind::Close(
+            AccessMode::Write
+        ))));
+        assert!(triggers_reload(EventKind::Modify(ModifyKind::Name(
+            RenameMode::Both
+        ))));
+    }
 }
