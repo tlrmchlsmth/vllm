@@ -9,12 +9,13 @@
 //! swaps it into a [`ReloadableTls`] cell read per handshake; in-flight
 //! connections keep the context they negotiated with.
 
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use notify::{RecursiveMode, Watcher};
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use openssl::ssl::SslContext;
 use tls_listener::AsyncTls;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -72,7 +73,6 @@ pub(crate) fn spawn_cert_reloader(
 
 async fn run(tls: TlsConfig, http: ReloadableTls, grpc: Option<ReloadableTls>) {
     let files = watched_files(&tls);
-    let dirs = watched_dirs(&files);
 
     // Watch the parent directories: a symlink-swap rotation changes
     // the leaf inode, which a file watch would stop following.
@@ -86,16 +86,9 @@ async fn run(tls: TlsConfig, http: ReloadableTls, grpc: Option<ReloadableTls>) {
             return;
         }
     };
-    let mut watching = false;
-    for dir in &dirs {
-        match watcher.watch(dir, RecursiveMode::NonRecursive) {
-            Ok(()) => watching = true,
-            Err(err) => {
-                warn!(error = %err, dir = %dir.display(), "failed to watch SSL certificate directory")
-            }
-        }
-    }
-    if !watching {
+    let mut dirs = BTreeSet::new();
+    update_watches(&mut watcher, &files, &mut dirs);
+    if dirs.is_empty() {
         warn!("no SSL certificate directory could be watched; hot-reload is inactive");
         return;
     }
@@ -117,6 +110,7 @@ async fn run(tls: TlsConfig, http: ReloadableTls, grpc: Option<ReloadableTls>) {
                 },
             }
         }
+        update_watches(&mut watcher, &files, &mut dirs);
         reload(&tls, &http, grpc.as_ref());
     }
 }
@@ -167,15 +161,88 @@ fn watched_files(tls: &TlsConfig) -> Vec<PathBuf> {
     .collect()
 }
 
-fn watched_dirs(files: &[PathBuf]) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = files
-        .iter()
-        .map(|file| match file.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-            _ => PathBuf::from("."),
-        })
-        .collect();
-    dirs.sort();
-    dirs.dedup();
-    dirs
+fn update_watches(
+    watcher: &mut RecommendedWatcher,
+    files: &[PathBuf],
+    watching: &mut BTreeSet<PathBuf>,
+) {
+    let mut wanted = BTreeSet::new();
+    for file in files {
+        let Some(parent) = file.parent() else {
+            continue;
+        };
+        // Follow rotating parent symlinks: watch the directory containing each
+        // link before resolving the target, since a target watch pins its inode.
+        let ancestors: Vec<_> = parent.ancestors().collect();
+        for ancestor in ancestors.into_iter().rev() {
+            if ancestor.symlink_metadata().is_ok_and(|metadata| metadata.is_symlink())
+                && let Some(container) = ancestor.parent()
+            {
+                watch_directory(watcher, container, watching, &mut wanted);
+            }
+        }
+        watch_directory(watcher, parent, watching, &mut wanted);
+    }
+
+    watching.retain(|dir| {
+        if wanted.contains(dir) {
+            true
+        } else {
+            let _ = watcher.unwatch(dir);
+            false
+        }
+    });
+}
+
+fn watch_directory(
+    watcher: &mut RecommendedWatcher,
+    dir: &Path,
+    watching: &mut BTreeSet<PathBuf>,
+    wanted: &mut BTreeSet<PathBuf>,
+) {
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let result = dir.canonicalize().map_err(notify::Error::io).and_then(|canonical| {
+        if wanted.insert(canonical.clone()) && !watching.contains(&canonical) {
+            watcher.watch(&canonical, RecursiveMode::NonRecursive)?;
+            watching.insert(canonical);
+        }
+        Ok(())
+    });
+    if let Err(err) = result {
+        warn!(error = %err, dir = %dir.display(), "failed to watch SSL certificate directory");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[test]
+    fn watches_rotating_parent_symlink_and_updates_its_target() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        for version in ["v1", "v2"] {
+            fs::create_dir(root.join(version)).unwrap();
+        }
+        symlink("v1", root.join("current")).unwrap();
+        let files = [root.join("current/tls.crt"), root.join("current/tls.key")];
+        let mut watcher =
+            notify::recommended_watcher(|_: notify::Result<notify::Event>| {}).unwrap();
+        let mut dirs = BTreeSet::new();
+
+        update_watches(&mut watcher, &files, &mut dirs);
+        assert_eq!(dirs, BTreeSet::from([root.clone(), root.join("v1")]));
+
+        symlink("v2", root.join("staged")).unwrap();
+        fs::rename(root.join("staged"), root.join("current")).unwrap();
+        update_watches(&mut watcher, &files, &mut dirs);
+        assert_eq!(dirs, BTreeSet::from([root.clone(), root.join("v2")]));
+    }
 }
