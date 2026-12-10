@@ -325,6 +325,25 @@ fn render_args_reject_tls_without_certificate() {
 }
 
 #[test]
+fn render_accepts_ssl_refresh_off_flags() {
+    for flag in ["--disable-ssl-refresh", "--no-enable-ssl-refresh"] {
+        let cli = Cli::try_parse_from([
+            "vllm-rs",
+            "render",
+            "Qwen/Qwen2.5-0.5B-Instruct",
+            "--ssl-certfile",
+            "/tmp/cert.pem",
+            flag,
+        ])
+        .unwrap();
+        let Command::Render(args) = cli.command else {
+            panic!("expected render args");
+        };
+        assert!(!args.into_config().tls.unwrap().enable_ssl_refresh);
+    }
+}
+
+#[test]
 fn render_args_reject_client_cert_verification_without_ca() {
     let cli = Cli::try_parse_from([
         "vllm-rs",
@@ -490,6 +509,7 @@ fn serve_args_forward_python_flags_with_separator() {
                             ssl_cert_reqs: 0,
                             ssl_ciphers: None,
                             enable_ssl_refresh: false,
+                            disable_ssl_refresh: false,
                         },
                         root_path: None,
                         profiler_config: None,
@@ -4442,6 +4462,7 @@ fn serve_args_accept_handshake_aliases() {
                             ssl_cert_reqs: 0,
                             ssl_ciphers: None,
                             enable_ssl_refresh: false,
+                            disable_ssl_refresh: false,
                         },
                         root_path: None,
                         profiler_config: None,

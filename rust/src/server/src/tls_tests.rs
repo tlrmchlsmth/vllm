@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{HttpListenerMode, TlsConfig};
 use crate::listener::{Listener, MaybeTlsListener};
-use crate::tls_reload::{self, ReloadableTls};
+use crate::tls_reload::{self, ReloadableTls, TlsAcceptor};
 use crate::{ConnectionTimeouts, serve_connections, tls};
 
 // ============================================================================
@@ -292,7 +292,7 @@ async fn spawn_server_with_timeouts(
     let server_shutdown = shutdown.clone();
     tokio::spawn(async move {
         let listener = match server_config {
-            Some(context) => MaybeTlsListener::tls(listener, ReloadableTls::new(context)),
+            Some(context) => MaybeTlsListener::tls(listener, TlsAcceptor::Fixed(context)),
             None => MaybeTlsListener::plain(listener),
         };
         let _ = serve_connections(listener, app, server_shutdown.cancelled_owned(), timeouts).await;
@@ -721,7 +721,7 @@ async fn spawn_reloadable_server(cell: ReloadableTls) -> (String, CancellationTo
     let shutdown = CancellationToken::new();
     let server_shutdown = shutdown.clone();
     tokio::spawn(async move {
-        let listener = MaybeTlsListener::tls(listener, cell);
+        let listener = MaybeTlsListener::tls(listener, TlsAcceptor::Reloadable(cell));
         let _ = serve_connections(
             listener,
             app,
@@ -801,7 +801,8 @@ async fn watcher_reloads_the_certificate_when_files_change() {
     let tls = server_tls(&certs, 0);
     let cell = ReloadableTls::new(tls::build_server_config(&tls).expect("build context"));
     let (addr, shutdown) = spawn_reloadable_server(cell.clone()).await;
-    let _reloader = tls_reload::spawn_cert_reloader(tls.clone(), cell.clone(), None);
+    let _reloader = tls_reload::spawn_cert_reloader(tls.clone(), cell.clone(), None)
+        .expect("registered watcher");
     let before = served_cert_der(&certs, &addr).await;
 
     rotate_cert_files(&certs);
@@ -855,7 +856,7 @@ async fn watcher_reloads_across_atomic_symlink_swap() {
     };
     let cell = ReloadableTls::new(tls::build_server_config(&tls).expect("build context"));
     let (addr, shutdown) = spawn_reloadable_server(cell.clone()).await;
-    let _reloader = tls_reload::spawn_cert_reloader(tls.clone(), cell.clone(), None);
+    let _reloader = tls_reload::spawn_cert_reloader(tls, cell, None).expect("registered watcher");
     let before = served_cert_der(&certs, &addr).await;
 
     // Stage the new cert in ..v2, then atomically swap ..data -> ..v2.
@@ -877,5 +878,58 @@ async fn watcher_reloads_across_atomic_symlink_swap() {
         }
     }
     assert!(reloaded, "watcher did not reload after the symlink swap");
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn watcher_follows_rotating_parent_symlink_and_watches_its_new_target() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let certs = TestCerts::generate();
+    let mount = tempfile::tempdir().unwrap();
+    let root = mount.path();
+    for (version, cert, key) in [
+        ("v1", "server.pem", "server.key"),
+        ("v2", "server_chain.pem", "server_chain.key"),
+    ] {
+        let dir = root.join(version);
+        fs::create_dir(&dir).unwrap();
+        fs::copy(certs.path(cert), dir.join("tls.crt")).unwrap();
+        fs::copy(certs.path(key), dir.join("tls.key")).unwrap();
+    }
+    symlink("v1", root.join("current")).unwrap();
+    symlink("v2", root.join("staged")).unwrap();
+
+    let tls = TlsConfig {
+        cert_file: Some(root.join("current/tls.crt").to_str().unwrap().to_owned()),
+        key_file: Some(root.join("current/tls.key").to_str().unwrap().to_owned()),
+        enable_ssl_refresh: true,
+        ..server_tls(&certs, 0)
+    };
+    let cell = ReloadableTls::new(tls::build_server_config(&tls).unwrap());
+    let (addr, shutdown) = spawn_reloadable_server(cell.clone()).await;
+    let _reloader = tls_reload::spawn_cert_reloader(tls, cell, None).unwrap();
+    let original = served_cert_der(&certs, &addr).await;
+    fs::rename(root.join("staged"), root.join("current")).unwrap();
+
+    let wait_for_cert = |expected: Vec<u8>| {
+        let certs = &certs;
+        let addr = &addr;
+        tokio::time::timeout(Duration::from_secs(10), async move {
+            while served_cert_der(certs, addr).await != expected {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    };
+    let rotated = X509::from_pem(&fs::read(certs.path("server_chain.pem")).unwrap())
+        .unwrap()
+        .to_der()
+        .unwrap();
+    wait_for_cert(rotated).await.expect("parent symlink swap not observed");
+
+    fs::copy(certs.path("server.pem"), root.join("v2/tls.crt")).unwrap();
+    fs::copy(certs.path("server.key"), root.join("v2/tls.key")).unwrap();
+    wait_for_cert(original).await.expect("new target write not observed");
     shutdown.cancel();
 }
