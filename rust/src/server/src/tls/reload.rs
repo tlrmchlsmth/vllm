@@ -10,7 +10,7 @@
 //! connections keep the context they negotiated with.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -120,10 +120,20 @@ fn watch(
     grpc: Option<&ReloadableTls>,
     poll_interval: Duration,
 ) -> Result<PollWatcher> {
-    let handler = {
+    let reconcile = {
         let (tls, http, grpc) = (tls.clone(), http.clone(), grpc.cloned());
+        let reload_lock = Arc::new(Mutex::new(()));
+        move || {
+            // Serialize reconciliation with callbacks so an older context
+            // cannot overwrite a newer one.
+            let _guard = reload_lock.lock().expect("TLS reload lock poisoned");
+            reload(&tls, &http, grpc.as_ref())
+        }
+    };
+    let handler = {
+        let reconcile = reconcile.clone();
         move |event: notify::Result<notify::Event>| match event {
-            Ok(event) => match reload(&tls, &http, grpc.as_ref()) {
+            Ok(event) => match reconcile() {
                 Ok(()) => info!(files = ?event.paths, "Reloaded SSL certificate chain"),
                 Err(err) => warn!(
                     error = %format_args!("{err:#}"),
@@ -157,6 +167,14 @@ fn watch(
             .with_context(|| format!("failed to watch SSL certificate file {file:?}"))?;
     }
     info!(?files, "watching SSL certificate files for changes");
+    // Reconcile after registering every watch: a rotation since the initial
+    // context build may already be in notify's baseline.
+    if let Err(err) = reconcile() {
+        warn!(
+            error = %err.as_report(),
+            "SSL certificate reconciliation failed; keeping the current certificate"
+        );
+    }
     Ok(watcher)
 }
 
