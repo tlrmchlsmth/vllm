@@ -11,6 +11,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -20,6 +21,8 @@ use openssl::ssl::SslContext;
 use thiserror_ext::AsReport as _;
 use tls_listener::AsyncTls;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::{Instant, MissedTickBehavior};
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{info, warn};
 
 use crate::config::TlsConfig;
@@ -74,7 +77,7 @@ where
 pub(crate) struct ServerTls {
     pub(crate) http: ReloadableTls,
     pub(crate) grpc: Option<ReloadableTls>,
-    _watcher: Option<PollWatcher>,
+    _watcher: Option<AbortOnDropHandle<()>>,
 }
 
 impl ServerTls {
@@ -97,7 +100,10 @@ impl ServerTls {
             .map(ReloadableTls::new);
         let watcher = tls
             .enable_ssl_refresh
-            .then(|| watch(tls, &http, grpc.as_ref(), poll_interval))
+            .then(|| {
+                CertWatcher::new(tls, &http, grpc.as_ref())
+                    .map(|watcher| AbortOnDropHandle::new(tokio::spawn(watcher.run(poll_interval))))
+            })
             .transpose()?;
         Ok(Self {
             http,
@@ -114,50 +120,109 @@ impl ServerTls {
 /// change (every reload reads the files), other files in the directory do not
 /// count, and a symlink re-pointed anywhere on the path (the Kubernetes
 /// `..data` swap, or a symlinked directory) is followed on the next poll.
-fn watch(
-    tls: &TlsConfig,
-    http: &ReloadableTls,
-    grpc: Option<&ReloadableTls>,
-    poll_interval: Duration,
-) -> Result<PollWatcher> {
-    let handler = {
-        let (tls, http, grpc) = (tls.clone(), http.clone(), grpc.cloned());
-        move |event: notify::Result<notify::Event>| match event {
-            Ok(event) => match reload(&tls, &http, grpc.as_ref()) {
-                Ok(()) => info!(files = ?event.paths, "Reloaded SSL certificate chain"),
-                Err(err) => warn!(
-                    error = %format_args!("{err:#}"),
-                    "SSL certificate reload failed; keeping the current certificate"
-                ),
-            },
-            Err(err) => {
-                warn!(error = %err.as_report(), "SSL certificate watcher reported an error")
+struct CertWatcher {
+    watcher: PollWatcher,
+    changed: Arc<AtomicBool>,
+    retry: bool,
+    tls: TlsConfig,
+    http: ReloadableTls,
+    grpc: Option<ReloadableTls>,
+}
+
+impl CertWatcher {
+    fn new(tls: &TlsConfig, http: &ReloadableTls, grpc: Option<&ReloadableTls>) -> Result<Self> {
+        let changed = Arc::new(AtomicBool::new(false));
+        let handler = {
+            let changed = changed.clone();
+            move |event: notify::Result<notify::Event>| match event {
+                Ok(_) => changed.store(true, Ordering::Relaxed),
+                Err(err) => {
+                    warn!(error = %err.as_report(), "SSL certificate watcher reported an error")
+                }
+            }
+        };
+        let config = notify::Config::default().with_manual_polling().with_compare_contents(true);
+        let mut watcher = PollWatcher::new(handler, config)
+            .context("failed to start the SSL certificate watcher")?;
+
+        // The files the contexts are built from: the cert chain, the key when it
+        // is a separate file, and the CA when client certificates are verified.
+        let files: Vec<&str> = [
+            tls.cert_file.as_deref(),
+            tls.key_file.as_deref(),
+            tls.ca_certs.as_deref().filter(|_| tls.cert_reqs != 0),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        for file in &files {
+            watcher
+                .watch(Path::new(file), RecursiveMode::NonRecursive)
+                .with_context(|| format!("failed to watch SSL certificate file {file:?}"))?;
+        }
+        info!(?files, "watching SSL certificate files for changes");
+
+        let mut watcher = Self {
+            watcher,
+            changed,
+            retry: false,
+            tls: tls.clone(),
+            http: http.clone(),
+            grpc: grpc.cloned(),
+        };
+        // Reconcile after watch registration: a rotation since the initial
+        // context build may already be in notify's baseline.
+        watcher.reload();
+        Ok(watcher)
+    }
+
+    async fn run(mut self, poll_interval: Duration) {
+        let mut ticks = tokio::time::interval_at(Instant::now() + poll_interval, poll_interval);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            match tokio::task::spawn_blocking(move || {
+                self.poll();
+                self
+            })
+            .await
+            {
+                Ok(watcher) => self = watcher,
+                Err(err) => {
+                    warn!(error = %err, "SSL certificate watcher stopped");
+                    break;
+                }
             }
         }
-    };
-    let config = notify::Config::default()
-        .with_poll_interval(poll_interval)
-        .with_compare_contents(true);
-    let mut watcher =
-        PollWatcher::new(handler, config).context("failed to start the SSL certificate watcher")?;
-
-    // The files the contexts are built from: the cert chain, the key when it
-    // is a separate file, and the CA when client certificates are verified.
-    let files: Vec<&str> = [
-        tls.cert_file.as_deref(),
-        tls.key_file.as_deref(),
-        tls.ca_certs.as_deref().filter(|_| tls.cert_reqs != 0),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    for file in &files {
-        watcher
-            .watch(Path::new(file), RecursiveMode::NonRecursive)
-            .with_context(|| format!("failed to watch SSL certificate file {file:?}"))?;
     }
-    info!(?files, "watching SSL certificate files for changes");
-    Ok(watcher)
+
+    fn poll(&mut self) {
+        if let Err(err) = self.watcher.poll_blocking() {
+            warn!(error = %err.as_report(), "SSL certificate watcher poll failed");
+        }
+        let changed = self.changed.swap(false, Ordering::Relaxed);
+        // Retry after a transient file error even when the next poll produces
+        // no event, such as when a key's permissions are restored.
+        if changed || self.retry {
+            self.reload();
+        }
+    }
+
+    fn reload(&mut self) {
+        self.retry = match reload(&self.tls, &self.http, self.grpc.as_ref()) {
+            Ok(()) => {
+                info!("Reloaded SSL certificate chain");
+                false
+            }
+            Err(err) => {
+                warn!(
+                    error = %err.as_report(),
+                    "SSL certificate reload failed; keeping the current certificate"
+                );
+                true
+            }
+        };
+    }
 }
 
 /// Rebuild the active TLS context(s) and swap them in, all-or-nothing: if any
@@ -336,6 +401,51 @@ mod tests {
             "a bad write must keep the old cert"
         );
         shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn watcher_reconciles_rotation_before_registration() {
+        let certs = TestCerts::generate();
+        let tls = server_tls(&certs, 0);
+        let http = ReloadableTls::new(tls::build_server_config(&tls).expect("build HTTP context"));
+        let grpc =
+            ReloadableTls::new(tls::build_grpc_server_config(&tls).expect("build gRPC context"));
+
+        rotate_cert_files(&certs);
+        let _watcher = CertWatcher::new(&tls, &http, Some(&grpc)).expect("register watches");
+
+        let expected = leaf_der(certs.path("server_chain.pem"));
+        for listener in [&http, &grpc] {
+            let context = listener.current();
+            let actual = context.certificate().expect("certificate").to_der().expect("cert DER");
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn watcher_retries_failed_reload_without_a_new_event() {
+        let certs = TestCerts::generate();
+        let tls = server_tls(&certs, 0);
+        let http = ReloadableTls::new(tls::build_server_config(&tls).expect("build HTTP context"));
+        let mut watcher = CertWatcher::new(&tls, &http, None).expect("register watches");
+        let before = http.current();
+
+        std::fs::copy(certs.path("server_chain.pem"), certs.path("server.pem"))
+            .expect("rotate certificate before its key");
+        watcher.poll();
+        assert!(Arc::ptr_eq(&before, &http.current()));
+
+        std::fs::copy(certs.path("server_chain.key"), certs.path("server.key"))
+            .expect("finish rotation");
+        // Advance the baseline without delivering a change to the reload loop,
+        // as when notify's hash becomes available after a permission error.
+        watcher.watcher.poll_blocking().expect("update baseline");
+        watcher.changed.store(false, Ordering::Relaxed);
+        watcher.poll();
+
+        let context = http.current();
+        let actual = context.certificate().expect("certificate").to_der().expect("cert DER");
+        assert_eq!(actual, leaf_der(certs.path("server_chain.pem")));
     }
 
     #[tokio::test]
