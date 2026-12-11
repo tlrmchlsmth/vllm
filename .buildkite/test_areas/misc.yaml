@@ -694,6 +694,25 @@ steps:
       - pytest -v -s tests/multimodal/test_cache.py::test_sleep_wake_preserves_mm_cache_consistency
       - pytest -v -s tests/utils_
 
+- label: ":computer: (CPU) ZMQ port-zero compatibility with urllib3 1.26"
+  key: zmq-port-zero-urllib3-126
+  device: cpu-small
+  automatic_shard: false
+  timeout_in_minutes: 10
+  depends_on:
+  - image-build-cpu
+  source_file_dependencies:
+  - .buildkite/test_areas/misc.yaml
+  - tests/utils_/test_network_utils.py
+  - vllm/utils/network_utils.py
+  working_dir: "/vllm-workspace/"
+  commands:
+  # Exercise urllib3 1.26.13, which drops port zero, in an isolated import path.
+  - >-
+    uv pip install --no-deps --target /tmp/vllm-urllib3-126 'urllib3==1.26.13' &&
+    PYTHONPATH=/tmp/vllm-urllib3-126$${PYTHONPATH:+:$$PYTHONPATH}
+    pytest -v -s --noconftest tests/utils_/test_network_utils.py -k split_zmq_path
+
 # Disabled until the cmake installation is locked.
 # - label: ":computer: (CPU) Params, Env, Tokenizers, Parser"
 #   key: cpu-params-env-tokenizers-parser

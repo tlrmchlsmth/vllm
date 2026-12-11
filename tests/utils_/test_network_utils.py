@@ -160,14 +160,24 @@ def test_get_open_port_ephemeral_without_dp_master_port(
         ("ipc://some_path", ("ipc", "some_path", "")),
         ("tcp://127.0.0.1:5555", ("tcp", "127.0.0.1", "5555")),
         ("tcp://[::1]:5555", ("tcp", "::1", "5555")),  # IPv6 address
-        # Port 0 = ephemeral port; urllib3 < 2 parses it as no port.
-        ("tcp://10.0.0.1:0", ("tcp", "10.0.0.1", "0")),
-        ("tcp://[::1]:0", ("tcp", "::1", "0")),
         ("inproc://some_identifier", ("inproc", "some_identifier", "")),
     ],
 )
 def test_split_zmq_path(path, expected):
     assert split_zmq_path(path) == expected
+
+
+@pytest.mark.parametrize(
+    "host,expected_host", [("10.0.0.1", "10.0.0.1"), ("[::1]", "::1")]
+)
+def test_split_zmq_path_port_zero_compatibility(host, expected_host):
+    assert split_zmq_path(f"tcp://{host}:0") == ("tcp", expected_host, "0")
+
+
+@pytest.mark.parametrize("suffix", ["/path:0", "?query=:0", "#fragment:0"])
+def test_split_zmq_path_requires_port_zero_in_authority(suffix):
+    with pytest.raises(ValueError, match="Invalid zmq path"):
+        split_zmq_path(f"tcp://127.0.0.1{suffix}")
 
 
 @pytest.mark.parametrize(
