@@ -1341,6 +1341,21 @@ class Platform:
         """
         eplb_config = parallel_config.eplb_config
         from vllm.config.parallel import EPLBCommunicatorBackend, EPLBPolicyOption
+        from vllm.distributed.nixl_utils import is_nixl_available
+
+        # Only NIXL supports async EPLB with stateless groups in-tree.
+        if parallel_config.enable_elastic_ep and eplb_config.use_async:
+            if cls._enum == PlatformEnum.XPU:
+                raise ValueError(
+                    "Elastic EP with async EPLB is unsupported on XPU "
+                    "because its device communicator requires stateful groups."
+                )
+            if not is_nixl_available():
+                raise ValueError(
+                    "Elastic EP with async EPLB requires the NIXL "
+                    "package. Either install NIXL or set "
+                    "--eplb-config.use_async=false."
+                )
 
         if eplb_config.policy is None:
             eplb_config.policy = "default"
@@ -1354,8 +1369,6 @@ class Platform:
             # is incompatible with async EPLB (multi-stream conflicts) and
             # batched isend/irecv hangs under high load.
             # See https://github.com/pytorch/pytorch/issues/174288
-            from vllm.distributed.nixl_utils import is_nixl_available
-
             if cls._enum == PlatformEnum.XPU:
                 # On XPU, use the device-native XCCL P2P backend.
                 eplb_config.communicator = "torch_xccl"

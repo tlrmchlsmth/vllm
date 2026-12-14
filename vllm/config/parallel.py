@@ -1216,17 +1216,6 @@ class ParallelConfig:
                     "Elastic EP supports a single API server/core client path "
                     "or data_parallel_external_lb, but not hybrid load balancing."
                 )
-            # NIXL is only required by the CUDA async-EPLB path; other
-            # platforms route elastic EP to their own communicators.
-            if self.eplb_config.use_async and current_platform.is_cuda_alike():
-                from vllm.distributed.nixl_utils import is_nixl_available
-
-                if not is_nixl_available():
-                    raise ValueError(
-                        "Elastic EP with async EPLB requires the NIXL "
-                        "package. Either install NIXL or set "
-                        "--eplb-config.use_async=false."
-                    )
 
         if self.data_parallel_size > 1 or self.data_parallel_size_local == 0:
             # Data parallel was specified in the engine args.
