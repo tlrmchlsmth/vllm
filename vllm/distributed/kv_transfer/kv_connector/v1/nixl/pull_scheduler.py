@@ -5,7 +5,7 @@
 import time
 from typing import TYPE_CHECKING, Any
 
-from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
+from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
     NixlBaseConnectorScheduler,
 )
@@ -34,33 +34,38 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, engine_id, kv_cache_config)
-        # Local requests sharing a remote prefill (e.g. parallel sampling), by
-        # remote request id. P frees it after a single read, so only the first one
-        # reads it and the others reuse its blocks from the local prefix cache.
-        self._shared_prefills: dict[ReqId, list[Request]] = {}
+        # Request IDs can repeat across engines. Each producer frees its
+        # blocks after one read, so elect one reader per engine and request.
+        self._shared_prefills: dict[tuple[EngineId, ReqId], list[Request]] = {}
+
+    @staticmethod
+    def _prefill_key(params: dict[str, Any]) -> tuple[EngineId, ReqId]:
+        return params.get("remote_engine_id", ""), params.get("remote_request_id", "")
 
     def on_new_request(self, request: "Request") -> None:
         super().on_new_request(request)
         params = request.kv_transfer_params
         if params and params.get("do_remote_prefill") and "remote_request_id" in params:
-            group = self._shared_prefills.setdefault(params["remote_request_id"], [])
+            key = self._prefill_key(params)
+            group = self._shared_prefills.setdefault(key, [])
             group.append(request)
 
     def _reader(self, request: "Request", params: dict[str, Any]) -> "Request":
         """The request reading the remote prefill this one shares."""
-        remote_id = params.get("remote_request_id", "")
-        return self._shared_prefills.get(remote_id, [request])[0]
+        key = self._prefill_key(params)
+        return self._shared_prefills.get(key, [request])[0]
 
     def _leave_shared_prefill(self, request: "Request", params: dict[str, Any]) -> bool:
         """True if another request reads, or may still read, the remote prefill."""
-        group = self._shared_prefills.get(params.get("remote_request_id", ""), [])
+        key = self._prefill_key(params)
+        group = self._shared_prefills.get(key, [])
         if request not in group:
             return False
         # Once the reader has read, it stays first so no other request reads.
         if request is not group[0] or params.get("do_remote_prefill"):
             group.remove(request)
         if all(r.is_finished() for r in group):
-            del self._shared_prefills[params["remote_request_id"]]
+            del self._shared_prefills[key]
         return bool(group)
 
     def get_num_new_matched_tokens(
