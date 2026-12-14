@@ -40,11 +40,19 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         self._shared_prefills: dict[ReqId, list[Request]] = {}
 
     def on_new_request(self, request: "Request") -> None:
-        super().on_new_request(request)
         params = request.kv_transfer_params
         if params and params.get("do_remote_prefill") and "remote_request_id" in params:
-            group = self._shared_prefills.setdefault(params["remote_request_id"], [])
-            group.append(request)
+            # A late sibling can arrive after the reader has released P's
+            # blocks. Recompute locally without starting a heartbeat or read.
+            remote_id = params["remote_request_id"]
+            if (
+                params.get("_parallel_follower")
+                and remote_id not in self._shared_prefills
+            ):
+                params["do_remote_prefill"] = False
+            else:
+                self._shared_prefills.setdefault(remote_id, []).append(request)
+        super().on_new_request(request)
 
     def _reader(self, request: "Request", params: dict[str, Any]) -> "Request":
         """The request reading the remote prefill this one shares."""

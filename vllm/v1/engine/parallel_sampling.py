@@ -101,7 +101,21 @@ class ParentRequest:
         """
         child_req_id = f"{index}_{self.request_id}"
         self.child_requests.add(child_req_id)
-        return child_req_id, self._get_child_sampling_params(index)
+        params = self._get_child_sampling_params(index)
+        extra = params.extra_args
+        if (
+            extra
+            and (transfer := extra.get("kv_transfer_params"))
+            and transfer.get("do_remote_prefill")
+        ):
+            # Children are submitted in order and can outlive the reader's
+            # scheduler group. Keep their transfer state private even without a seed.
+            params = copy(params)
+            params.extra_args = {
+                **extra,
+                "kv_transfer_params": {**transfer, "_parallel_follower": index > 0},
+            }
+        return child_req_id, params
 
     @property
     def n(self) -> int:
