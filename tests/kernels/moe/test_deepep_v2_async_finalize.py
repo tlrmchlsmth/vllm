@@ -214,7 +214,9 @@ def test_expanded_receiver_uses_gpu_counts_and_clears_padding(dtype):
     assert meta.expert_num_tokens.tolist() == [2, 0]
     assert meta.expert_num_tokens_cpu is None
     assert meta.psum_recv_per_rank is None
-    assert meta.expert_input_alignment == 4
+    assert meta.grouped_input is not None
+    assert meta.grouped_input.alignment == 4
+    assert meta.grouped_input.expert_ends.tolist() == [2, 4]
     for tensor in (prepared_x.float(), prepared_scales, prepared_weights):
         assert torch.isfinite(tensor).all()
         assert torch.count_nonzero(tensor[2:]) == 0

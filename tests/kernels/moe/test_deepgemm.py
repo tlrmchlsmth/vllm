@@ -335,12 +335,8 @@ def test_block_fp8_padding_on_graph_replay(num_tokens, with_metadata, monkeypatc
 
 @pytest.mark.parametrize("power_of_two_weights", [True, False])
 @pytest.mark.skipif(not is_deep_gemm_supported(), reason="Requires deep_gemm kernels")
-def test_grouped_input_expert_ends_match_prepared_route(
-    monkeypatch, power_of_two_weights
-):
-    """Producer-supplied expert ends give the same live rows as the prepared route."""
-    from unittest.mock import Mock
-
+def test_grouped_input_expert_ends_match_permuted_route(power_of_two_weights):
+    """Grouped input and ordinary permutation agree on live output rows."""
     import vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe as impl
     from vllm.utils.deep_gemm import DeepGemmQuantScaleFMT
 
@@ -374,16 +370,9 @@ def test_grouped_input_expert_ends_match_prepared_route(
     quant = fp8_w8a8_moe_quant_config(w1_scale=s1, w2_scale=s2, block_shape=BLOCK_SIZE)
     experts = impl.DeepGemmExperts(make_dummy_moe_config(), quant)
 
-    prepare = Mock(wraps=impl.prepare_expanded_deepgemm_input)
-    monkeypatch.setattr(impl, "prepare_expanded_deepgemm_input", prepare)
     outputs = []
-    for expert_ends in (None, ends):
-        metadata = mk.ExpertTokensMetadata(
-            counts,
-            None,
-            expert_input_alignment=alignment,
-            expert_input_ends=expert_ends,
-        )
+    for grouped_input in (None, mk.GroupedExpertInput(alignment, ends)):
+        metadata = mk.ExpertTokensMetadata(counts, None, grouped_input=grouped_input)
         shapes = experts.workspace_shapes(
             num_rows, 2 * n, k, 1, e, e, metadata, MoEActivation.SILU
         )
@@ -415,7 +404,6 @@ def test_grouped_input_expert_ends_match_prepared_route(
             False,
         )
         outputs.append(output[live].clone())
-    assert prepare.call_count == 1
     assert outputs[0].abs().sum() > 0
     tolerance = 0 if power_of_two_weights else 2**-6
     torch.testing.assert_close(
@@ -1062,7 +1050,7 @@ def test_deepgemm_fp4_padded_decode_padding_robust(
 
 @pytest.mark.parametrize("num_rows", [3, 8193])
 @pytest.mark.parametrize("with_expert_map", [False, True])
-def test_expanded_preparation_masks_padding_and_builds_live_expert_bounds(
+def test_expanded_preparation_masks_padding_and_maps_expert_ids(
     num_rows, with_expert_map
 ):
     from vllm.model_executor.layers.fused_moe.deep_gemm_utils import (
@@ -1073,8 +1061,6 @@ def test_expanded_preparation_masks_padding_and_builds_live_expert_bounds(
     # Offset, strided inputs exercise the last partial tile and pointer arithmetic.
     ids = torch.randint(-1, 48, (num_rows + 1, 2), device="cuda")[1:, :1]
     scales = torch.rand((num_rows + 1, 320), device="cuda")[1:, ::2]
-    counts = torch.arange(48, device="cuda", dtype=torch.int64) % 7
-    counts[::3] = 0
     expert_map = (
         torch.arange(48, device="cuda", dtype=torch.int32).flip(0)
         if with_expert_map
@@ -1084,15 +1070,10 @@ def test_expanded_preparation_masks_padding_and_builds_live_expert_bounds(
     expected_ids = torch.where(ids[:, 0] >= 0, mapped, -1).to(torch.int32)
     scales[ids[:, 0] < 0] = float("nan")
     expected_scales = torch.where((expected_ids >= 0)[:, None], scales, 1)
-    padded = (counts + 127) // 128 * 128
-    expected_ends = (padded.cumsum(0) - padded + counts).to(torch.int32)
 
-    actual_scales, actual_ids, actual_ends = prepare_expanded_deepgemm_input(
-        ids, scales, counts, expert_map, 128
-    )
+    actual_scales, actual_ids = prepare_expanded_deepgemm_input(ids, scales, expert_map)
     torch.testing.assert_close(actual_ids, expected_ids, rtol=0, atol=0)
     torch.testing.assert_close(actual_scales, expected_scales, rtol=0, atol=0)
-    torch.testing.assert_close(actual_ends, expected_ends, rtol=0, atol=0)
 
 
 def test_expanded_preparation_uses_64_bit_id_row_offsets():
@@ -1103,9 +1084,7 @@ def test_expanded_preparation_uses_64_bit_id_row_offsets():
     ids = torch.empty_strided((3, 1), (1 << 30, 1), device="cuda", dtype=torch.int64)
     ids[:, 0].copy_(torch.arange(3, device="cuda"))
     scales = torch.ones((3, 40), device="cuda")
-    counts = torch.zeros(48, device="cuda", dtype=torch.int32)
-    counts[:3] = 1
-    _, actual_ids, _ = prepare_expanded_deepgemm_input(ids, scales, counts, None, 128)
+    _, actual_ids = prepare_expanded_deepgemm_input(ids, scales, None)
     torch.testing.assert_close(
         actual_ids, torch.arange(3, device="cuda", dtype=torch.int32), rtol=0, atol=0
     )

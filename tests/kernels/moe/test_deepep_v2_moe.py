@@ -471,12 +471,6 @@ def _deep_ep_v2_moe(
                 if experts_backend == "deep_gemm" and (
                     current_platform.is_device_capability_family(90)
                 ):
-                    # DeepEP's expert ends go to DeepGEMM as they are.
-                    def unexpected_prepare(*args, **kwargs):
-                        raise AssertionError("Expanded DeepGEMM must use DeepEP ends")
-
-                    dg.prepare_expanded_deepgemm_input = unexpected_prepare
-
                     expert_apply = fused_experts.apply
 
                     def apply_with_poisoned_padding(output, *, topk_ids, **kwargs):
