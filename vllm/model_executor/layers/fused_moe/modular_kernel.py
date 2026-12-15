@@ -152,6 +152,15 @@ class RouterWeightApplication(Enum):
 
 
 @dataclass(slots=True)
+class GroupedExpertInput:
+    """Rows grouped by expert. Finalize must read only live output rows."""
+
+    alignment: int
+    expert_ends: torch.Tensor
+    """Contiguous int32 exclusive ends of live rows, including prior padding."""
+
+
+@dataclass(slots=True)
 class ExpertTokensMetadata:
     """Metadata regarding expert-token routing."""
 
@@ -161,13 +170,7 @@ class ExpertTokensMetadata:
     # local->global expert-id offset, set when globalization is deferred to the
     # experts' fused align kernel.
     rank_expert_offset: int | None = None
-    expert_input_alignment: int | None = None
-    """Alignment of input rows already grouped by expert, including padding."""
-    expert_input_ends: torch.Tensor | None = None
-    """[E] int32 end row of each expert's live rows in the aligned grouped
-    input (DeepGEMM's prefix-sum layout), when the producer already has it.
-    Experts that use it may leave the padding rows of their output unwritten,
-    so the producer's finalize must read live rows only."""
+    grouped_input: GroupedExpertInput | None = None
 
     @staticmethod
     def make_from_list(
