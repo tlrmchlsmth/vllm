@@ -7,7 +7,7 @@ import time
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
@@ -16,10 +16,7 @@ from vllm.distributed.nixl_utils import nixl_agent_config
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.async_lookup import AsyncLookupManager
 from vllm.v1.kv_offload.base import (
-    Locality,
     LookupResult,
-    Medium,
-    OffloadingEvent,
     OffloadKey,
     ReqContext,
 )
@@ -39,6 +36,7 @@ from vllm.v1.kv_offload.tiering.obj.config import (
     InfiniaStoreConfig,
     ObjStoreConfig,
 )
+from vllm.v1.kv_offload.tiering.storage import StorageTier
 
 if TYPE_CHECKING:
     from nixl._api import nixl_prepped_dlist_handle, nixl_xfer_handle
@@ -55,6 +53,9 @@ NIXL_DONE = "DONE"
 # Device ID for CPU DRAM descriptors. DRAM is not a multi-device resource so
 # the device ID is always 0.
 NIXL_DEV_ID: int = 0
+
+# Per tier, shared across queued copies and in-flight transfers.
+_STAGING_BYTES = 256 * 1024**2
 
 # Fields for NIXL OBJ descriptors: (addr, len, dev_id, obj_key).
 # For existence probes addr and len are placeholders — no data is read.
@@ -83,15 +84,13 @@ class TransferEntry(NamedTuple):
 
 @dataclass
 class StagedRows:
-    """A job's rows copied back to back. An object is written whole, so a row
-    split into pieces is gathered here before a store and scattered from here
-    after a load; a job that has such rows stages all of its rows."""
+    """Primary rows transfer in place. Split rows use pre-registered slots."""
 
     job: TransferJob
     op: str
-    buffer: np.ndarray
-    reg: object = None
-    dlist: "nixl_prepped_dlist_handle | None" = None
+    indices: np.ndarray
+    # Global row -> staging descriptor, in job order.
+    copies: list[tuple[int, int]]
     # The gather (store) or scatter (load) running off the scheduler thread.
     copy: "Future[None] | None" = None
     transfer_time: float | None = None
@@ -156,15 +155,12 @@ class ObjAsyncLookupManager(AsyncLookupManager):
         return (r is not None for r in results)
 
 
-class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
+class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup, StorageTier):
     """Secondary tier for S3-compatible, Azure Blob, or Infinia storage.
 
     Handles CPU DRAM <-> object storage transfers. GPU <-> CPU is managed by the
     primary tier. Object keys are formed as `{prefix}/{hash_shard}/{hash}.bin`.
     """
-
-    medium: ClassVar[Medium] = Medium.STORAGE
-    supports_kv_regions: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -206,8 +202,9 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             tier_type,
             backpressure_detector,
             access_mode=access_mode,
+            enable_kv_events=enable_kv_events,
+            locality=locality,
         )
-        self.locality = Locality(locality) if locality is not None else None
         if client not in _CLIENTS:
             raise ValueError(
                 f"Unsupported object store client {client!r}; "
@@ -216,23 +213,6 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         config_cls = _CLIENTS[client]
         self._backend = config_cls.nixl_backend
         self._connectivity_hint = config_cls.connectivity_hint
-
-        self.events: list[OffloadingEvent] | None = None
-        if enable_kv_events:
-            if offloading_spec.kv_events_config.enable_kv_cache_events:
-                self.events = []
-            else:
-                logger.warning(
-                    "enable_kv_events is set on secondary tier '%s' but KV "
-                    "cache events are disabled globally; the tier will not "
-                    "emit events.",
-                    tier_type,
-                )
-        # Track in-flight store jobs for lookup invalidation and KV events.
-        self._store_jobs: dict[JobId, TransferJob] = {}
-        # Keys of in-flight load (promotion) jobs, so a failed download can
-        # mark its own cached lookup verdicts False (see get_finished_jobs).
-        self._load_job_keys: dict[JobId, list[OffloadKey]] = {}
 
         agent_config = nixl_agent_config(backends=[], capture_telemetry=True)
         self._agent = nixl_agent("ObjAgent", agent_config)
@@ -257,6 +237,8 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
 
         self._dram_prepped_handle: nixl_prepped_dlist_handle | None = None
         self._staged: dict[JobId, StagedRows] = {}
+        self._slots: dict[int, np.ndarray] = {}
+        self._free_slots: dict[int, list[int]] = {}
         self._copy_pool: ThreadPoolExecutor | None = None
         if offloading_spec.extra_kv_regions:
             self._copy_pool = ThreadPoolExecutor(
@@ -275,6 +257,21 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             (base_addr + i * stride, stride, NIXL_DEV_ID)
             for i in range(len(self._primary_kv_view))
         ]
+        regions = self._offloading_spec.extra_kv_regions
+        for region in regions:
+            size = region.row_nbytes
+            count = min(region.num_rows, _STAGING_BYTES // len(regions) // size)
+            if not count:
+                raise ValueError(f"No staging space for a {size}-byte KV row")
+            buffer = np.empty(count * size, np.uint8)
+            base = buffer.ctypes.data
+            dram_descriptors.append((base, buffer.nbytes, NIXL_DEV_ID, ""))
+            free = self._free_slots.setdefault(size, [])
+            for offset in range(0, buffer.nbytes, size):
+                index = len(all_blocks)
+                free.append(index)
+                self._slots[index] = buffer[offset : offset + size]
+                all_blocks.append((base + offset, size, NIXL_DEV_ID))
         # NIXL_INIT_AGENT marks this as the local side; make_prepped_xfer requires
         # local_xfer_side tagged with NIXL_INIT_AGENT and remote_xfer_side tagged
         # with the peer agent name ("ObjAgent").
@@ -324,7 +321,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
     ) -> None:
         """Submit an async transfer. op is 'WRITE' (store) or 'READ' (load).
 
-        Moves the job's primary-tier rows in place, or ``staging``'s rows if
+        Moves the job's primary-tier rows in place, or `staging`'s rows if
         given.
         """
         job_id = job.job_id
@@ -332,7 +329,12 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         # The OBJ backend maps devId -> obj_key. All descriptors must have
         # unique devIds or later registrations overwrite earlier ones.
         nixl_files = [
-            (0, self._row_nbytes(row), dev_id, self._file_mapper.get_file_name(key))
+            (
+                0,
+                self.kv_rows.row_nbytes(row),
+                dev_id,
+                self._file_mapper.get_file_name(key),
+            )
             for dev_id, (key, row) in enumerate(
                 zip(job.keys, rows), self._next_obj_dev_id
             )
@@ -343,15 +345,8 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         obj_handle = None
         xfer_handle = None
         try:
-            if staging is None:
-                local_dlist = self._dram_prepped_handle
-                # NIXL takes indices as int32; a wider dtype costs a conversion.
-                local_indices = np.asarray(job.chunk_ids, dtype=np.int32)
-            else:
-                self._register_staging(staging)
-                local_dlist = staging.dlist
-                local_indices = np.arange(len(nixl_files), dtype=np.int32)
-
+            indices = job.chunk_ids if staging is None else staging.indices
+            local_indices = np.asarray(indices, dtype=np.int32)
             files_desc = self._agent.register_memory(nixl_files, "OBJ")
             if files_desc is None:
                 raise RuntimeError("register_memory (OBJ) returned no descriptors")
@@ -362,7 +357,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
 
             xfer_handle = self._agent.make_prepped_xfer(
                 op,
-                local_dlist,
+                self._dram_prepped_handle,
                 local_indices,
                 obj_handle,
                 np.arange(len(nixl_files), dtype=np.int32),
@@ -387,7 +382,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
                         logger.warning(
                             "%s failed for job %d: %s", method, job_id, cleanup_exc
                         )
-            self._release_staging(job_id, staging)
+            self._release_staging(staging)
             self._pending_results.append(JobResult(job_id=job_id, success=False))
             return
 
@@ -398,68 +393,57 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             staging=staging,
         )
 
-    def _row_nbytes(self, row: int) -> int:
-        # An out-of-range row fails the transfer rather than the submit call.
-        if 0 <= row < self.kv_rows.num_rows:
-            return self.kv_rows.row_nbytes(row)
-        return self.block_size_bytes
+    def _release_staging(self, staging: StagedRows | None) -> None:
+        if staging is not None:
+            for _, slot in staging.copies:
+                self._free_slots[len(self._slots[slot])].append(slot)
 
-    def _register_staging(self, staging: StagedRows) -> None:
-        base = staging.buffer.ctypes.data
-        staging.reg = self._agent.register_memory(
-            [(base, staging.buffer.nbytes, NIXL_DEV_ID, "")], "DRAM"
-        )
-        if staging.reg is None:
-            raise RuntimeError("register_memory (staging) returned no descriptors")
-        descs = []
-        offset = 0
-        for row in staging.job.chunk_ids.tolist():
-            nbytes = self.kv_rows.row_nbytes(row)
-            descs.append((base + offset, nbytes, NIXL_DEV_ID))
-            offset += nbytes
-        staging.dlist = self._agent.prep_xfer_dlist("NIXL_INIT_AGENT", descs, "DRAM")
-        if not staging.dlist:
-            raise RuntimeError("prep_xfer_dlist (staging) returned no handle")
-
-    def _release_staging(self, job_id: JobId, staging: StagedRows | None) -> None:
-        if staging is None:
-            return
-        try:
-            if staging.dlist:
-                self._agent.release_dlist_handle(staging.dlist)
-            if staging.reg is not None:
-                self._agent.deregister_memory(staging.reg)
-        except Exception as exc:
-            logger.warning("staging release failed for job %d: %s", job_id, exc)
-        staging.dlist = None
-        staging.reg = None
+    def _copy_rows(self, staging: StagedRows) -> None:
+        for row, slot in staging.copies:
+            buffer = self._slots[slot]
+            offset = 0
+            for piece in self.kv_rows.row_pieces(row):
+                part = buffer[offset : offset + len(piece)]
+                if staging.op == NIXL_WRITE:
+                    np.copyto(part, np.frombuffer(piece, np.uint8))
+                else:
+                    np.copyto(np.frombuffer(piece, np.uint8), part)
+                offset += len(piece)
 
     def _submit(self, job: TransferJob, op: str) -> None:
         rows = job.chunk_ids.tolist()
-        if all(row < len(self._primary_kv_view) for row in rows):
+        if all(0 <= row < len(self._primary_kv_view) for row in rows):
             self._submit_transfer(job, op)
             return
-        assert self._copy_pool is not None
-        kv_rows = self.kv_rows
-        try:
-            nbytes = sum(kv_rows.row_nbytes(row) for row in rows)
-        except IndexError:
-            logger.warning("job %d names a row outside the KV regions", job.job_id)
-            self._pending_results.append(JobResult(job_id=job.job_id, success=False))
-            return
-        staging = StagedRows(job=job, op=op, buffer=np.empty(nbytes, np.uint8))
+        staging = StagedRows(job, op, job.chunk_ids.astype(np.int32), [])
+        for i, row in enumerate(rows):
+            if 0 <= row < len(self._primary_kv_view):
+                continue
+            free = (
+                self._free_slots[self.kv_rows.row_nbytes(row)]
+                if 0 <= row < self.kv_rows.num_rows
+                else None
+            )
+            if not free:
+                self._release_staging(staging)
+                logger.warning(
+                    "No object staging slot for row %d of job %d", row, job.job_id
+                )
+                self._pending_results.append(
+                    JobResult(job_id=job.job_id, success=False)
+                )
+                return
+            slot = free.pop()
+            staging.indices[i] = slot
+            staging.copies.append((row, slot))
         if op == NIXL_WRITE:
-            staging.copy = self._copy_pool.submit(kv_rows.gather, rows, staging.buffer)
-            self._staged[job.job_id] = staging
+            self._start_copy(staging)
         else:
             self._submit_transfer(job, op, staging)
 
-    def _scatter_staged(self, staging: StagedRows, transfer_time: float | None) -> None:
+    def _start_copy(self, staging: StagedRows) -> None:
         assert self._copy_pool is not None
-        staging.transfer_time = transfer_time
-        staging.copy = self._copy_pool.submit(
-            self.kv_rows.scatter, staging.job.chunk_ids.tolist(), staging.buffer
-        )
+        staging.copy = self._copy_pool.submit(self._copy_rows, staging)
         self._staged[staging.job.job_id] = staging
 
     def _poll_staged(self) -> None:
@@ -474,6 +458,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             if error is not None:
                 logger.warning("staging copy failed for job %d: %s", job_id, error)
             if staging.op == NIXL_READ or error is not None:
+                self._release_staging(staging)
                 self._pending_results.append(
                     JobResult(
                         job_id=job_id,
@@ -487,10 +472,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
         if not self._request_is_ready(req_context):
             return LookupResult.MISS
-        result = self._lookup_manager.lookup(key, req_context)
-        if result is None:
-            return LookupResult.RETRY
-        return LookupResult.HIT if result else LookupResult.MISS
+        return super().lookup(key, req_context)
 
     def submit_store(self, job_metadata: TransferJob) -> None:
         if not self._request_is_ready(job_metadata.req_context):
@@ -581,10 +563,11 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
 
             del self._transfers[job_id]
             staging = entry.staging
-            self._release_staging(job_id, staging)
             if staging is not None and staging.op == NIXL_READ and success:
-                self._scatter_staged(staging, transfer_time)
+                staging.transfer_time = transfer_time
+                self._start_copy(staging)
                 continue
+            self._release_staging(staging)
             self._pending_results.append(
                 JobResult(
                     job_id=job_id,
@@ -601,41 +584,8 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         results = self._pending_results
         self._pending_results = []
         for result in results:
-            job = self._store_jobs.pop(result.job_id, None)
-            if result.success and job is not None:
-                self._lookup_manager.mark_present(job.keys)
-                if self.events is not None and job.keys:
-                    keys = list(job.keys)
-                    self.events.append(
-                        OffloadingEvent(
-                            keys=keys,
-                            medium=self.medium,
-                            removed=False,
-                            locality=self.locality,
-                            req_id=job.req_context.req_id,
-                            positions=[
-                                job.req_context.get_offload_key_position(k)
-                                for k in keys
-                            ],
-                        )
-                    )
-            # Mark only the keys that did not load as a miss; the request
-            # recomputes them. The miss is per-request (cleared when the request
-            # finishes), so other requests still HIT the blocks that loaded
-            # fine. nixl reports the batch as a whole (successful_keys is None),
-            # so today this marks all keys; the subtraction keeps it correct if
-            # partial results are ever reported.
-            load_keys = self._load_job_keys.pop(result.job_id, None)
-            if load_keys is not None and not result.success:
-                successful = set(result.successful_keys or ())
-                failed = [k for k in load_keys if k not in successful]
-                self._lookup_manager.mark_miss(failed)
+            self._finish_job(result)
         return results
-
-    def take_events(self) -> Iterable[OffloadingEvent]:
-        if self.events is not None:
-            yield from self.events
-            self.events.clear()
 
     def drain_jobs(self) -> None:
         """Block until every submitted transfer has completed or failed.
@@ -686,7 +636,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
                 self._agent.deregister_memory(entry.files_desc)
             except Exception as exc:
                 logger.warning("deregister_memory failed for job %d: %s", job_id, exc)
-            self._release_staging(job_id, entry.staging)
+            self._release_staging(entry.staging)
         self._transfers.clear()
         if self._dram_prepped_handle is not None:
             try:
@@ -700,3 +650,5 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             except Exception as exc:
                 logger.warning("failed to deregister primary buffer: %s", exc)
             self._primary_reg = None
+        self._slots.clear()
+        self._free_slots.clear()

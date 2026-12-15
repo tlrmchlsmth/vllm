@@ -84,6 +84,14 @@ vllm serve DSA_MODEL \
         "secondary_tiers": [{"type": "fs", "root_dir": "/mnt/kv"}]}}'
 ```
 
+Host publications follow the connector's write permissions and request offload
+limits. Only full host blocks within the eligible prefix are stored.
+
+The object-store tier reserves up to 256 MiB of additional host memory per
+tier for assembling split rows. Ordinary CPU rows transfer directly. If a
+job needs more staging slots than are available, the tier rejects the whole
+job. Failed loads fall back to recomputation.
+
 See [HiSparse](../design/hisparse.md#offloading-the-host-pool).
 
 ## Single-Tier Setup (CPU Only)

@@ -70,7 +70,7 @@ def probe_o_direct(directory: str) -> bool:
 
 
 def region_is_o_direct_aligned(region: KVRegion) -> bool:
-    """Whether every row piece of ``region`` meets O_DIRECT's alignment: its
+    """Whether every row piece of `region` meets O_DIRECT's alignment: its
     address, its length and its offset within the row's file."""
     align = mmap.PAGESIZE
     file_offset = 0
@@ -206,8 +206,8 @@ def batch_store_block(
 ) -> int:
     """Store a batch of KV rows to disk in one call.
 
-    Row ``i`` (the concatenation of its pieces) is written atomically to
-    ``paths[i]`` via a temp-file rename. Rows whose file already exists are
+    Row `i` (the concatenation of its pieces) is written atomically to
+    `paths[i]` via a temp-file rename. Rows whose file already exists are
     skipped. Raises on first error.
 
     Returns:
@@ -230,9 +230,9 @@ def batch_load_block(
 ) -> None:
     """Load a batch of KV rows from disk in one call.
 
-    ``paths[i]`` is read into the pieces of row ``i``, in order. Raises on
+    `paths[i]` is read into the pieces of row `i`, in order. Raises on
     first error (see _load_block for the delete-on-short-read policy). On
-    failure the raised OSError carries ``num_succeeded`` = the number of rows
+    failure the raised OSError carries `num_succeeded` = the number of rows
     loaded before the failing one, so the tier can keep them.
     """
     if _HAS_FSIO_C:
@@ -243,5 +243,5 @@ def batch_load_block(
         except OSError as exc:
             # Rows 0..i-1 loaded fine; record the count for partial keep.
             # The C path sets the same attribute via PyObject_SetAttrString.
-            exc.num_succeeded = i  # type: ignore[attr-defined]
+            exc.num_succeeded = i  # ty: ignore[missing-attribute]
             raise

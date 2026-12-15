@@ -1742,8 +1742,13 @@ def test_split_rows_stage_through_whole_objects():
     try:
         keys = [key(1), key(2), key(3)]
         tier.submit_store(make_job(1, keys, [3, 1, 4]))
+        # Only two of four staging rows remain until the store completes.
+        tier.submit_store(make_job(3, keys, [2, 3, 5]))
         tier.drain_jobs()
-        assert [r.success for r in tier.get_finished_jobs()] == [True]
+        assert {r.job_id: r.success for r in tier.get_finished_jobs()} == {
+            1: True,
+            3: False,
+        }
         assert sorted(objects.values()) == sorted(expected[row] for row in (3, 1, 4))
 
         buffer[:] = 0

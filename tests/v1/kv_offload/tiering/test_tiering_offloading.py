@@ -2886,7 +2886,7 @@ class TestTieringOffloadingManager:
         )
 
         with pytest.raises(AssertionError):
-            self.manager._cascade_existing_chunks_to_request_level_tiers(keys, ctx, {0})
+            self.manager.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
 
     def _start_in_flight_primary_write(self, keys: list[OffloadKey]) -> ReqContext:
         """Leave a GPU->primary write for `keys` open, so they look present to

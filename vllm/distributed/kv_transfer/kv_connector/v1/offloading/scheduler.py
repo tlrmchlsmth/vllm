@@ -436,7 +436,8 @@ class OffloadingConnectorScheduler:
             publication_pending=coordinator.has_pending_publication,
         )
         manager.attach_region_primary(self._host)
-        coordinator.add_publish_listener(self._host.on_published)
+        if self.access_mode.can_write:
+            coordinator.add_publish_listener(self._host.on_published)
 
     def _lookup_host_restore(
         self, req_status: RequestOffloadState, num_host_tokens: int
@@ -451,6 +452,7 @@ class OffloadingConnectorScheduler:
         req = req_status.req
         req_context = req_status.make_req_context()
         keys: list[OffloadKey] = []
+        deferred = False
         restoring = False
         block_size = host.block_size
         num_blocks = min(
@@ -462,11 +464,14 @@ class OffloadingConnectorScheduler:
             req_status.key_index.positions[key] = (block_idx + 1) * block_size
             result = self.manager.lookup(key, req_context)
             if result is LookupResult.RETRY:
-                return None
+                deferred = True
+                continue
             if result is LookupResult.MISS:
                 break
             restoring |= result is LookupResult.HIT_PENDING
             keys.append(key)
+        if deferred:
+            return None
         return keys if restoring else []
 
     def _maybe_observe_lookup_async_delay(
@@ -1038,6 +1043,10 @@ class OffloadingConnectorScheduler:
         except Exception:
             del self._req_status[request.request_id]
             raise
+        if self._host is not None and self.access_mode.can_write:
+            self._host.track_publications(
+                request.request_id, req_status.offload_token_limit
+            )
         self._events_tracker.on_new_request(request, self.config.kv_group_configs)
 
     def get_num_new_matched_tokens(
@@ -1151,7 +1160,10 @@ class OffloadingConnectorScheduler:
             host_keys = [
                 key for key in host_keys if req_status.key_index.positions[key] <= end
             ]
-            if any(host.lookup(key) is not LookupResult.HIT for key in host_keys):
+            context = req_status.make_req_context()
+            if any(
+                host.lookup(key, context) is not LookupResult.HIT for key in host_keys
+            ):
                 return self._commit_load(req_status, num_hit_tokens, probe, host_keys)
             # The load cannot reach a restore: look up within the host prefix.
             probe = _LookupProbe()

@@ -22,7 +22,7 @@ Native offload core
         │     spec / manager / policy / transfer worker / shared region
         │        │  ParentManager / SecondaryTierManager
         │        └─ tiering/ secondary tiers (fs, obj, p2p, kvcr, example)
-        │              all via the CPU primary
+        │              via the CPU and optional region primaries
         └─ fs/ direct path (FSOffloadingSpec)
               device memory to files, no CPU staging
 ```
@@ -45,6 +45,7 @@ Native offload core
 | `TieringOffloadingManager` | Composition: lookup cascade, promotion/cascade, backpressure, tier poll. | Copying bytes; concrete primary-tier internals. |
 | `RegionPrimary` | The primary tier of one group's keys whose rows are an extra KV region allocated and evicted by its owner (the HiSparse host pool, implemented in the adapter). Changes its index only on the scheduler thread; off-thread calls are recorded and applied at step end. | Tiers; the owner's types reach core only through this interface. |
 | `ParentManager` / `SecondaryTierManager` | One tier's I/O and key translation; the only upward channel from a tier. | Direct GPU memory, holding a lock across an upward call, heavy scheduler-thread work. |
+| `StorageTier` | Common filesystem and object-store lookup verdicts, completion tracking and store events. | Backend I/O and primary allocation. |
 | `AsyncLookupManager` | Per-tier background existence probes. | Primary tier or scheduler state. |
 | Store triggers (`on_compute`, `on_handoff`) | When finished/prompt chunks become store jobs. | Other triggers, transfer backends. |
 | FS thread pool | Generic priority executor for disk I/O. | Domain types such as `JobId`. |
