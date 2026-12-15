@@ -18,21 +18,13 @@ import json
 import os
 from collections.abc import Iterable
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 from typing_extensions import override
 
 from vllm.logger import init_logger
-from vllm.v1.kv_offload.base import (
-    Locality,
-    LookupResult,
-    Medium,
-    OffloadingEvent,
-    OffloadKey,
-    ReqContext,
-)
+from vllm.v1.kv_offload.base import ReqContext
 from vllm.v1.kv_offload.config import OffloadAccessMode
-from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.lookup import FsAsyncLookupManager
 from vllm.v1.kv_offload.tiering.backpressure import BackpressureDetector
 from vllm.v1.kv_offload.tiering.base import (
@@ -40,7 +32,6 @@ from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentContext,
     ScheduleEndContext,
-    SecondaryTierManager,
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.fs.io import (
@@ -50,6 +41,7 @@ from vllm.v1.kv_offload.tiering.fs.io import (
     region_is_o_direct_aligned,
 )
 from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
+from vllm.v1.kv_offload.tiering.storage import StorageTier
 
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.base import OffloadingSpec
@@ -60,7 +52,14 @@ logger = init_logger(__name__)
 _MANAGER_LOCK_POLL_S: float = 0.5
 
 
-class FileSystemTierManager(SecondaryTierManager):
+class _FileBatch(NamedTuple):
+    paths: list[str]
+    rows: list[list[memoryview]]
+    use_o_direct: bool
+    nbytes: int
+
+
+class FileSystemTierManager(StorageTier):
     """Pure-Python disk-backed secondary tier.
 
     Read-priority threads service load jobs preferentially; write-priority
@@ -82,8 +81,6 @@ class FileSystemTierManager(SecondaryTierManager):
     """
 
     allows_deferred_primary: ClassVar[bool] = True
-    medium: ClassVar[Medium] = Medium.STORAGE
-    supports_kv_regions: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -123,25 +120,11 @@ class FileSystemTierManager(SecondaryTierManager):
             tier_type,
             backpressure_detector,
             access_mode=access_mode,
+            enable_kv_events=enable_kv_events,
+            locality=locality,
+            root_dir=root_dir,
         )
-        self.locality = Locality(locality) if locality is not None else None
 
-        self.events: list[OffloadingEvent] | None = None
-        if enable_kv_events:
-            if offloading_spec.kv_events_config.enable_kv_cache_events:
-                self.events = []
-            else:
-                logger.warning(
-                    "enable_kv_events is set on secondary tier '%s' but KV "
-                    "cache events are disabled globally; the tier will not "
-                    "emit events.",
-                    tier_type,
-                )
-        # Track in-flight store jobs for lookup invalidation and KV events.
-        self._store_jobs: dict[JobId, TransferJob] = {}
-        # Keys of in-flight load (promotion) jobs, so a failed load can mark
-        # its own cached lookup verdicts False (see get_finished_jobs).
-        self._load_job_keys: dict[JobId, list[OffloadKey]] = {}
         # Fatal errors recorded by FS worker threads.
         self._job_errors: dict[JobId, Exception] = {}
         # Per load job: how many blocks loaded before a failure (partial keep).
@@ -155,14 +138,6 @@ class FileSystemTierManager(SecondaryTierManager):
         # their rows; stores count the rows actually written (set by the pool
         # worker, same ordering as _load_progress).
         self._job_bytes: dict[JobId, int] = {}
-
-        # Opt in; FileMapper enables it only for a parallelism-invariant block.
-        self.file_mapper = FileMapper.from_offloading_spec(
-            root_dir=root_dir,
-            offloading_spec=offloading_spec,
-            blocks_per_file=offloading_spec.blocks_per_chunk,
-            parallel_agnostic=True,
-        )
 
         config_path = self.file_mapper.get_config_file_path()
 
@@ -207,27 +182,30 @@ class FileSystemTierManager(SecondaryTierManager):
         # Set while drain_jobs() / shutdown waits on the pool
         self._draining = False
 
-    @override
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
-        result = self._lookup_manager.lookup(key, req_context)
-        if result is None:
-            return LookupResult.RETRY
-        return LookupResult.HIT if result else LookupResult.MISS
+    def _file_batch(self, job: TransferJob) -> _FileBatch:
+        """Resolve paths and row layout on the I/O worker."""
+        paths = [self.file_mapper.get_file_name(key) for key in job.keys]
+        rows = []
+        use_o_direct = True
+        nbytes = 0
+        for row in job.chunk_ids.tolist():
+            index, local = self.kv_rows.locate(row)
+            region = self.kv_rows.regions[index]
+            rows.append(region.row_pieces(local))
+            use_o_direct &= self._region_o_direct[index]
+            nbytes += region.row_nbytes
+        assert len(paths) == len(rows)
+        return _FileBatch(paths, rows, use_o_direct, nbytes)
 
     @override
     def submit_store(self, job_metadata: TransferJob) -> None:
         job_id = job_metadata.job_id
-        keys = list(job_metadata.keys)
         self._store_jobs[job_id] = job_metadata
-        paths = [self.file_mapper.get_file_name(key) for key in keys]
-        chunk_ids = job_metadata.chunk_ids.tolist()
-        nbytes = self._rows_nbytes(chunk_ids)
-        use_o_direct = self._rows_o_direct(chunk_ids)
 
         def store_task() -> None:
-            rows = [self.kv_rows.row_pieces(cid) for cid in chunk_ids]
-            num_written = batch_store_block(paths, rows, use_o_direct)
-            self._job_bytes[job_id] = nbytes * num_written // max(len(rows), 1)
+            batch = self._file_batch(job_metadata)
+            written = batch_store_block(batch.paths, batch.rows, batch.use_o_direct)
+            self._job_bytes[job_id] = batch.nbytes * written // max(len(batch.rows), 1)
 
         self._pool.enqueue_store(job_id, 1, [store_task])
 
@@ -250,18 +228,11 @@ class FileSystemTierManager(SecondaryTierManager):
                 self._load_job_keys[job_id] = []
                 return
 
-            keys = list(job_metadata.keys)
-            self._load_job_keys[job_id] = list(keys)
-            # TODO (varun): Path generation is expensive. Consider doing in
-            # Scheduler thread.
-            paths = [self.file_mapper.get_file_name(k) for k in keys]
-            chunk_ids = job_metadata.chunk_ids.tolist()
-            assert len(paths) == len(chunk_ids)
-            self._job_bytes[job_id] = self._rows_nbytes(chunk_ids)
-            rows = [self.kv_rows.row_pieces(cid) for cid in chunk_ids]
-
+            self._load_job_keys[job_id] = list(job_metadata.keys)
+            batch = self._file_batch(job_metadata)
+            self._job_bytes[job_id] = batch.nbytes
             try:
-                batch_load_block(paths, rows, self._rows_o_direct(chunk_ids))
+                batch_load_block(batch.paths, batch.rows, batch.use_o_direct)
             except OSError as exc:
                 # Runs on the pool worker thread. Record how many blocks loaded
                 # before the failure so get_finished_jobs can keep them; this
@@ -273,7 +244,7 @@ class FileSystemTierManager(SecondaryTierManager):
                 # the C and Python load paths.
                 logger.debug(
                     "Load of %d blocks for job %s failed at block %d: %s",
-                    len(paths),
+                    len(batch.paths),
                     job_id,
                     num_succeeded,
                     exc,
@@ -281,21 +252,6 @@ class FileSystemTierManager(SecondaryTierManager):
                 raise
 
         self._pool.enqueue_load(job_id, 1, [load_task])
-
-    def _rows_nbytes(self, rows: list[int]) -> int:
-        """Bytes in ``rows``; rows outside kv_rows fail in the I/O task."""
-        kv_rows = self.kv_rows
-        return sum(
-            kv_rows.row_nbytes(row) for row in rows if 0 <= row < kv_rows.num_rows
-        )
-
-    def _rows_o_direct(self, rows: list[int]) -> bool:
-        kv_rows = self.kv_rows
-        return all(
-            self._region_o_direct[kv_rows.locate(row)[0]]
-            for row in rows
-            if 0 <= row < kv_rows.num_rows
-        )
 
     @override
     def get_finished_jobs(self) -> Iterable[JobResult]:
@@ -307,62 +263,21 @@ class FileSystemTierManager(SecondaryTierManager):
         results = []
         for finished in self._pool.get_finished():
             transfer_bytes = self._job_bytes.pop(finished.job_id, None)
-            job = self._store_jobs.pop(finished.job_id, None)
-            if job is not None and finished.success:
-                # Successful store makes previously absent keys known-present.
-                self._lookup_manager.mark_present(job.keys)
-                if self.events is not None and job.keys:
-                    keys = list(job.keys)
-                    self.events.append(
-                        OffloadingEvent(
-                            keys=keys,
-                            medium=self.medium,
-                            removed=False,
-                            locality=self.locality,
-                            req_id=job.req_context.req_id,
-                            positions=[
-                                job.req_context.get_offload_key_position(k)
-                                for k in keys
-                            ],
-                        )
-                    )
-            load_keys = self._load_job_keys.pop(finished.job_id, None)
-            num_succeeded = self._load_progress.pop(finished.job_id, 0)
-            if load_keys is not None and not finished.success:
-                # A batched load stops at the first bad block and reports how
-                # many loaded before it. Those earlier blocks are kept in the
-                # primary tier (reported via successful_keys); only this block
-                # and the ones after it are marked a miss and recomputed.
-                successful = load_keys[:num_succeeded]
-                failed = load_keys[num_succeeded:]
-                self._lookup_manager.mark_miss(failed)
-                results.append(
-                    JobResult(
-                        job_id=finished.job_id,
-                        success=False,
-                        successful_keys=tuple(successful) if successful else None,
-                        transfer_time=finished.transfer_time,
-                        transfer_bytes=transfer_bytes,
-                        finished_at=finished.finished_at,
-                    )
-                )
-                continue
-            results.append(
-                JobResult(
-                    job_id=finished.job_id,
-                    success=finished.success,
-                    transfer_time=finished.transfer_time,
-                    transfer_bytes=transfer_bytes,
-                    finished_at=finished.finished_at,
-                )
+            # A failed batch keeps the prefix read before the first bad file.
+            count = self._load_progress.pop(finished.job_id, 0)
+            result = JobResult(
+                job_id=finished.job_id,
+                success=finished.success,
+                successful_keys=tuple(self._load_job_keys[finished.job_id][:count])
+                if count
+                else None,
+                transfer_time=finished.transfer_time,
+                transfer_bytes=transfer_bytes,
+                finished_at=finished.finished_at,
             )
+            self._finish_job(result)
+            results.append(result)
         return results
-
-    @override
-    def take_events(self) -> Iterable[OffloadingEvent]:
-        if self.events is not None:
-            yield from self.events
-            self.events.clear()
 
     @contextmanager
     def _drain_scope(self):

@@ -84,10 +84,14 @@ class ScriptedTier(SecondaryTierManager):
         job: TransferJob,
         success: bool = True,
         deferred_release: threading.Event | None = None,
+        successful_keys: tuple[OffloadKey, ...] | None = None,
     ) -> None:
         self.finished.append(
             JobResult(
-                job_id=job.job_id, success=success, deferred_release=deferred_release
+                job_id=job.job_id,
+                success=success,
+                deferred_release=deferred_release,
+                successful_keys=successful_keys,
             )
         )
 
@@ -105,7 +109,12 @@ class ScriptedTier(SecondaryTierManager):
 
 
 class Setup:
-    def __init__(self, request_level: bool = False, poll: bool = False) -> None:
+    def __init__(
+        self,
+        request_level: bool = False,
+        poll: bool = False,
+        token_limit: int | None = None,
+    ) -> None:
         region = MagicMock()
         primary_view = memoryview(
             torch.zeros(
@@ -166,6 +175,7 @@ class Setup:
         self.requests[self.request.request_id] = self.request
         self.positions: dict[OffloadKey, int] = {}
         self.manager.on_new_request(self.req_context())
+        self.host.track_publications(self.request.request_id, token_limit)
 
     def req_context(self, req_id: str = "req") -> ReqContext:
         return ReqContext(req_id=req_id, _offload_key_positions=self.positions)
@@ -236,8 +246,8 @@ def test_commit_restores_host_keys_and_publishes_them_between_steps():
     assert s.pool.get_num_free_blocks() == num_free
 
 
-@pytest.mark.parametrize("deferred", [False, True])
-def test_failed_restore_publishes_nothing_and_is_not_retried(deferred):
+@pytest.mark.parametrize("release_at", ["immediate", "schedule", "reset"])
+def test_failed_restore_publishes_nothing_and_is_not_retried(release_at):
     s = Setup()
     key = s.source_key(0)
     s.tier.keys.add(key)
@@ -245,17 +255,20 @@ def test_failed_restore_publishes_nothing_and_is_not_retried(deferred):
     s.manager.commit_hits([key], s.req_context())
     s.end_step()
 
-    release = threading.Event() if deferred else None
+    release = None if release_at == "immediate" else threading.Event()
     s.tier.finish(s.tier.loads[0], success=False, deferred_release=release)
     s.end_step()
 
     assert s.cached(0) is None
     assert s.manager.lookup(key, s.req_context()) is LookupResult.MISS
-    if deferred:
+    if release is not None:
         # The tier may still write the failed block.
         assert s.pool.get_num_free_blocks() == num_free - 1
         release.set()
-        s.end_step()
+        if release_at == "reset":
+            s.manager.reset_cache()
+        else:
+            s.end_step()
     assert s.pool.get_num_free_blocks() == num_free
 
 
@@ -316,6 +329,23 @@ def test_published_host_blocks_cascade_pinned_until_stored():
     assert s.cached(2) is blocks[2]
 
 
+@pytest.mark.parametrize("limit, count", [(0, 0), (BLOCK_SIZE + 1, 1)])
+def test_detached_publication_only_pins_eligible_full_blocks(limit, count):
+    s = Setup(request_level=True, token_limit=limit)
+    req_id = s.request.request_id
+    s.pending_publications.add(req_id)
+    s.manager.on_request_finished(s.req_context())
+    del s.requests[req_id]
+    blocks = s.publish(3)
+    s.pool.free_blocks(blocks)
+    assert [b.ref_cnt for b in blocks] == [int(i < count) for i in range(3)]
+    s.pending_publications.clear()
+    s.end_step()
+    assert [key for job in s.tier.stores for key in job.keys] == [
+        OffloadKey(b.block_hash) for b in blocks[:count]
+    ]
+
+
 def test_request_level_tiers_also_get_published_prefix_hits():
     s = Setup(request_level=True)
     blocks = s.pool.get_new_blocks(3)
@@ -369,6 +399,26 @@ def test_finished_request_waits_for_its_host_publication():
     s.end_step()
     assert len(s.tier.stores) == 1
     s.tier.on_request_finished.assert_called_once()
+
+
+def test_reset_finishes_request_waiting_for_publication_once(monkeypatch):
+    # Only the pending publication should keep the engine stepping.
+    monkeypatch.setattr(ScriptedTier, "tolerates_off_thread_polling", False)
+    s = Setup()
+    s.tier.on_request_finished = MagicMock()
+    s.pending_publications.add(s.request.request_id)
+    s.manager.on_request_finished(s.req_context())
+    assert s.manager.has_pending_work()
+
+    s.manager.reset_cache()
+    s.manager.on_reset_flushed()
+    s.pending_publications.clear()
+    (block,) = s.publish(1)
+    assert block.ref_cnt == 1
+    s.end_step()
+    s.tier.on_request_finished.assert_called_once()
+    assert not s.tier.stores
+    assert not s.manager.has_pending_work()
 
 
 def test_off_thread_calls_never_touch_the_host_pool():
@@ -450,8 +500,9 @@ def test_host_pool_keeps_an_idle_engine_stepping_for_peers():
         s.manager.shutdown()
 
 
-@pytest.mark.parametrize("success", [True, False])
-def test_restores_and_promotions_of_a_request_share_one_job(success):
+@pytest.mark.parametrize("host_ok", [True, False])
+@pytest.mark.parametrize("indexer_ok", [True, False])
+def test_restores_and_promotions_of_a_request_share_one_job(host_ok, indexer_ok):
     """A peer serves a request's loads as one round (a P/D prefiller has only
     one), so host restores and primary promotions from a tier are one job."""
     s = Setup()
@@ -460,15 +511,33 @@ def test_restores_and_promotions_of_a_request_share_one_job(success):
     s.positions[indexer_key] = BLOCK_SIZE
     s.tier.keys.update((host_key, indexer_key))
 
+    free = s.pool.get_num_free_blocks()
     assert s.manager.commit_hits([host_key, indexer_key], s.req_context())
     s.end_step()
 
     (job,) = s.tier.loads
     rows = dict(zip(job.keys, job.chunk_ids.tolist()))
     assert rows[indexer_key] < NUM_PRIMARY_CHUNKS <= rows[host_key]
-    s.tier.finish(job, success=success)
+    success = host_ok and indexer_ok
+    release = threading.Event() if host_ok != indexer_ok else None
+    outcomes = {host_key: host_ok, indexer_key: indexer_ok}
+    s.tier.finish(
+        job,
+        success=success,
+        successful_keys=None if success else tuple(k for k in job.keys if outcomes[k]),
+        deferred_release=release,
+    )
+    if release is not None:
+        # Check partial residency without a second chance to fetch from the tier.
+        s.tier.keys.clear()
     s.end_step()
-    hit = LookupResult.HIT if success else LookupResult.MISS
-    assert s.manager.lookup(host_key, s.req_context()) is hit
-    assert s.manager.lookup(indexer_key, s.req_context()) is hit
-    assert (s.cached(0) is not None) is success
+    for key, ok in outcomes.items():
+        expected = LookupResult.HIT if ok else LookupResult.MISS
+        assert s.manager.lookup(key, s.req_context()) is expected
+    assert (s.cached(0) is not None) is host_ok
+    if release is not None:
+        assert s.pool.get_num_free_blocks() == free - 1
+        release.set()
+        s.manager.commit_hits((), s.req_context())
+        s.end_step()
+        assert s.pool.get_num_free_blocks() == free

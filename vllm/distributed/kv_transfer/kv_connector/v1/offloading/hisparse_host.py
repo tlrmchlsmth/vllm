@@ -23,13 +23,22 @@ from vllm.v1.kv_offload.base import (
     get_offload_group_idx,
     make_offload_key,
 )
-from vllm.v1.kv_offload.tiering.region_primary import KeyPublication, RegionPrimary
+from vllm.v1.kv_offload.tiering.region_primary import Cascade, RegionPrimary
 from vllm.v1.request import Request
 
 
 @dataclass(slots=True)
-class HostPublication(KeyPublication):
+class _Publication:
+    req_id: str
+    first_new: int
+    keys: list[OffloadKey]
     blocks: list[KVCacheBlock]
+
+
+@dataclass(slots=True)
+class _PublicationCursor:
+    limit: int | None
+    queued: int = 0
 
 
 @dataclass(slots=True)
@@ -79,8 +88,8 @@ class HiSparseHostPrimary(RegionPrimary):
         self._failed_writes: list[tuple[KVCacheBlock, threading.Event]] = []
         # Restored blocks published last step, held for one more schedule.
         self._held: list[KVCacheBlock] = []
-        self._publications: list[KeyPublication] = []
-        self._num_queued: dict[str, int] = {}
+        self._publications: list[_Publication] = []
+        self._cursors: dict[str, _PublicationCursor] = {}
 
     @property
     def first_row(self) -> int:
@@ -104,7 +113,7 @@ class HiSparseHostPrimary(RegionPrimary):
         )
         return None if blocks is None else blocks[0]
 
-    def lookup(self, key: OffloadKey) -> LookupResult:
+    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
         if key in self._restoring:
             return LookupResult.HIT_PENDING
         if self._cached_block(key) is None:
@@ -118,7 +127,9 @@ class HiSparseHostPrimary(RegionPrimary):
         needs the request's tokens for its KV events."""
         return self._request_of(req_id) is not None
 
-    def prepare_read(self, keys: Collection[OffloadKey]) -> np.ndarray:
+    def prepare_read(
+        self, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> np.ndarray:
         """Pin published blocks for a transfer out of the pool."""
         assert self._on_scheduler_thread()
         blocks = []
@@ -130,7 +141,9 @@ class HiSparseHostPrimary(RegionPrimary):
         self.block_pool.touch(blocks)
         return self._rows(blocks)
 
-    def complete_read(self, keys: Collection[OffloadKey]) -> None:
+    def complete_read(
+        self, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> None:
         for key in keys:
             reading = self._reading[key]
             self._released.append(reading.pop(0))
@@ -188,6 +201,11 @@ class HiSparseHostPrimary(RegionPrimary):
         may still be written to, so its block is reused only once it is."""
         self._landed.extend((key, success, release) for key in keys)
 
+    def track_publications(self, req_id: str, token_limit: int | None) -> None:
+        # The final publication can outlive the scheduler's request state.
+        limit = None if token_limit is None else token_limit // self.block_size
+        self._cursors[req_id] = _PublicationCursor(limit)
+
     def on_published(
         self, request: Request, blocks: Sequence[KVCacheBlock], first_new: int
     ) -> None:
@@ -197,38 +215,35 @@ class HiSparseHostPrimary(RegionPrimary):
         were already cached.
         """
         req_id = request.request_id
-        start = self._num_queued.get(req_id, 0)
-        if len(blocks) <= start:
+        cursor = self._cursors.get(req_id)
+        if cursor is None:
             return
-        new_blocks = list(blocks[start:])
+        start = cursor.queued
+        stop = len(blocks) if cursor.limit is None else min(len(blocks), cursor.limit)
+        if stop <= start:
+            return
+        new_blocks = list(blocks[start:stop])
         self.block_pool.touch(new_blocks)
         keys = []
         for block in new_blocks:
             assert block.block_hash is not None
             keys.append(OffloadKey(block.block_hash))
         self._publications.append(
-            HostPublication(req_id, start, first_new, keys, new_blocks)
+            _Publication(req_id, max(0, first_new - start), keys, new_blocks)
         )
-        self._num_queued[req_id] = len(blocks)
-
-    def take_publications(self) -> list[KeyPublication]:
-        publications, self._publications = self._publications, []
-        return publications
-
-    def release_publication(self, publication: KeyPublication) -> None:
-        assert isinstance(publication, HostPublication)
-        self.block_pool.free_blocks(publication.blocks)
+        cursor.queued = stop
 
     def publication_pending(self, req_id: str) -> bool:
         """Whether the request's host blocks may still be published."""
-        return self._publication_pending(req_id) or any(
-            publication.req_id == req_id for publication in self._publications
+        return req_id in self._cursors and (
+            self._publication_pending(req_id)
+            or any(publication.req_id == req_id for publication in self._publications)
         )
 
     def forget(self, req_id: str) -> None:
-        self._num_queued.pop(req_id, None)
+        self._cursors.pop(req_id, None)
 
-    def on_schedule_end(self) -> dict[str, list[OffloadKey]]:
+    def on_schedule_end(self, cascade: Cascade) -> dict[str, list[OffloadKey]]:
         assert self._on_scheduler_thread()
         if self._released:
             self.block_pool.free_blocks(self._released)
@@ -263,6 +278,10 @@ class HiSparseHostPrimary(RegionPrimary):
         self._landed = []
         for request, blocks in restored.values():
             self._publish(request, blocks)
+        for publication in self._publications:
+            cascade(publication.req_id, publication.keys, publication.first_new)
+            self.block_pool.free_blocks(publication.blocks)
+        self._publications.clear()
         return failed
 
     def _publish(self, request: Request, restored: dict[int, KVCacheBlock]) -> None:
@@ -299,7 +318,10 @@ class HiSparseHostPrimary(RegionPrimary):
         )
 
     def reset(self) -> None:
-        assert not self._failed_writes
+        for block, event in self._failed_writes:
+            assert event.is_set(), "tier still writing after drain"
+            self._released.append(block)
+        self._failed_writes.clear()
         for blocks in self._reading.values():
             self._released.extend(blocks)
         self._reading.clear()
@@ -309,9 +331,11 @@ class HiSparseHostPrimary(RegionPrimary):
         self._restoring.clear()
         self._num_unallocated = 0
         self._landed = []
-        for publication in self.take_publications():
-            self.release_publication(publication)
-        self._num_queued.clear()
+        for publication in self._publications:
+            self._released.extend(publication.blocks)
+        self._publications.clear()
+        for cursor in self._cursors.values():
+            cursor.queued = 0
         self.block_pool.free_blocks(self._released + self._held)
         self._released = []
         self._held = []

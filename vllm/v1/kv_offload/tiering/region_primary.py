@@ -4,27 +4,14 @@
 
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Sequence
 
 import numpy as np
 
 from vllm.v1.kv_offload.base import LookupResult, OffloadKey, ReqContext
 
-
-@dataclass(slots=True)
-class KeyPublication:
-    """Keys a request newly made readable in a `RegionPrimary`, pinned until
-    the tiering manager has claimed them for its tiers.
-
-    `keys` are the request's keys from index `start` on; those before
-    `first_new` were readable already.
-    """
-
-    req_id: str
-    start: int
-    first_new: int
-    keys: list[OffloadKey]
+# Request id, pinned keys and index of the first newly cached key.
+Cascade = Callable[[str, Collection[OffloadKey], int], None]
 
 
 class RegionPrimary(ABC):
@@ -46,7 +33,7 @@ class RegionPrimary(ABC):
         """Global row of the region's first row."""
 
     @abstractmethod
-    def lookup(self, key: OffloadKey) -> LookupResult:
+    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
         """HIT, readable and pinnable now; HIT_PENDING, being restored or
         readable but not pinnable on this thread; MISS otherwise."""
 
@@ -54,11 +41,15 @@ class RegionPrimary(ABC):
     def can_restore_for(self, req_id: str) -> bool: ...
 
     @abstractmethod
-    def prepare_read(self, keys: Collection[OffloadKey]) -> np.ndarray:
+    def prepare_read(
+        self, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> np.ndarray:
         """Pin readable keys; returns their rows."""
 
     @abstractmethod
-    def complete_read(self, keys: Collection[OffloadKey]) -> None: ...
+    def complete_read(
+        self, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> None: ...
 
     @abstractmethod
     def reserve_restores(
@@ -83,12 +74,6 @@ class RegionPrimary(ABC):
         """A failed restore's row is reused only once `release` is set."""
 
     @abstractmethod
-    def take_publications(self) -> list[KeyPublication]: ...
-
-    @abstractmethod
-    def release_publication(self, publication: KeyPublication) -> None: ...
-
-    @abstractmethod
     def publication_pending(self, req_id: str) -> bool:
         """Whether the request may still publish keys."""
 
@@ -96,9 +81,9 @@ class RegionPrimary(ABC):
     def forget(self, req_id: str) -> None: ...
 
     @abstractmethod
-    def on_schedule_end(self) -> dict[str, list[OffloadKey]]:
-        """Apply recorded calls and publish landed restores; returns the keys
-        whose restore failed, by request."""
+    def on_schedule_end(self, cascade: Cascade) -> dict[str, list[OffloadKey]]:
+        """Publish restores and cascade pinned keys before releasing them.
+        Return failed restores by request."""
 
     @abstractmethod
     def has_pending_work(self) -> bool: ...

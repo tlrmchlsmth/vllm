@@ -7,13 +7,11 @@ import ctypes
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
-import numpy as np
-
 
 @dataclass(frozen=True)
 class RowSegment:
-    """One piece of every row of a region: row ``r``'s piece starts at byte
-    ``offset + r * stride`` of the region and spans ``nbytes``."""
+    """One piece of every row of a region: row `r`'s piece starts at byte
+    `offset + r * stride` of the region and spans `nbytes`."""
 
     offset: int
     stride: int
@@ -22,7 +20,7 @@ class RowSegment:
 
 @dataclass(frozen=True, eq=False)
 class KVRegion:
-    """``num_rows`` equally shaped KV rows in one host buffer.
+    """`num_rows` equally shaped KV rows in one host buffer.
 
     A row is the concatenation, in segment order, of its piece in every
     segment; tiers store and load it as that concatenation. The CPU primary
@@ -62,7 +60,7 @@ class KVRegion:
 
     @classmethod
     def from_rows(cls, rows: memoryview) -> "KVRegion":
-        """Wrap a ``(num_rows, ...)`` view whose rows are contiguous."""
+        """Wrap a `(num_rows, ...)` view whose rows are contiguous."""
         assert rows.shape is not None and rows.strides is not None
         row_stride = rows.strides[0]
         return cls(
@@ -76,7 +74,7 @@ class KVRegion:
         return len(self.segments) == 1
 
     def row_spans(self, row: int) -> list[tuple[int, int]]:
-        """``(byte offset, nbytes)`` of each piece of ``row``."""
+        """`(byte offset, nbytes)` of each piece of `row`."""
         if not 0 <= row < self.num_rows:
             raise IndexError(f"Row {row} is outside a {self.num_rows}-row region.")
         return [
@@ -84,10 +82,16 @@ class KVRegion:
             for segment in self.segments
         ]
 
+    def row_pieces(self, row: int) -> list[memoryview]:
+        return [
+            self.buffer[offset : offset + nbytes]
+            for offset, nbytes in self.row_spans(row)
+        ]
+
 
 class KVRows:
-    """The rows of several regions, numbered consecutively: region ``i``'s
-    row ``r`` is row ``first_row[i] + r``. TransferJob.chunk_ids index this
+    """The rows of several regions, numbered consecutively: region `i`'s
+    row `r` is row `first_row[i] + r`. TransferJob.chunk_ids index this
     space, so a job may mix rows of different regions."""
 
     def __init__(self, regions: Sequence[KVRegion]) -> None:
@@ -102,7 +106,7 @@ class KVRows:
         self.num_rows = num_rows
 
     def locate(self, row: int) -> tuple[int, int]:
-        """``(region index, row within the region)`` of global ``row``."""
+        """`(region index, row within the region)` of global `row`."""
         if not 0 <= row < self.num_rows:
             raise IndexError(f"Row {row} is outside {self.num_rows} KV rows.")
         index = bisect.bisect_right(self.first_row, row) - 1
@@ -115,29 +119,6 @@ class KVRows:
         return self.region_of(row).row_nbytes
 
     def row_pieces(self, row: int) -> list[memoryview]:
-        """Writable views of each piece of ``row``, in order."""
+        """Writable views of each piece of `row`, in order."""
         index, local = self.locate(row)
-        region = self.regions[index]
-        return [
-            region.buffer[offset : offset + nbytes]
-            for offset, nbytes in region.row_spans(local)
-        ]
-
-    def gather(self, rows: Sequence[int], out: np.ndarray) -> None:
-        """Copy ``rows`` back to back into ``out`` (uint8), each row as the
-        concatenation of its pieces."""
-        position = 0
-        for row in rows:
-            for piece in self.row_pieces(row):
-                end = position + len(piece)
-                np.copyto(out[position:end], np.frombuffer(piece, np.uint8))
-                position = end
-
-    def scatter(self, rows: Sequence[int], src: np.ndarray) -> None:
-        """Inverse of :meth:`gather`."""
-        position = 0
-        for row in rows:
-            for piece in self.row_pieces(row):
-                end = position + len(piece)
-                np.copyto(np.frombuffer(piece, np.uint8), src[position:end])
-                position = end
+        return self.regions[index].row_pieces(local)

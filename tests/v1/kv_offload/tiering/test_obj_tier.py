@@ -1448,11 +1448,11 @@ def test_obj_tier_replicated_layout_collapses_mapper_identity(make_tier):
     tp2_tier, _ = make_tier(offloading_spec=tp2_spec)
     tp4_tier, _ = make_tier(offloading_spec=tp4_spec)
     try:
-        assert tp2_tier._file_mapper.base_path == tp4_tier._file_mapper.base_path
-        assert tp2_tier._file_mapper.rank == 0
-        assert tp4_tier._file_mapper.rank == 0
-        assert tp2_tier._file_mapper.get_run_config() == (
-            tp4_tier._file_mapper.get_run_config()
+        assert tp2_tier.file_mapper.base_path == tp4_tier.file_mapper.base_path
+        assert tp2_tier.file_mapper.rank == 0
+        assert tp4_tier.file_mapper.rank == 0
+        assert tp2_tier.file_mapper.get_run_config() == (
+            tp4_tier.file_mapper.get_run_config()
         )
     finally:
         tp2_tier.shutdown()
@@ -1472,8 +1472,8 @@ def test_obj_tier_namespace_includes_blocks_per_chunk(make_tier):
         )
         tiers.append(make_tier(offloading_spec=spec)[0])
     try:
-        assert tiers[0]._file_mapper.get_file_name(key(1)) != (
-            tiers[1]._file_mapper.get_file_name(key(1))
+        assert tiers[0].file_mapper.get_file_name(key(1)) != (
+            tiers[1].file_mapper.get_file_name(key(1))
         )
     finally:
         for tier in tiers:
@@ -1523,8 +1523,7 @@ def test_obj_tier_cross_tp_canonical_round_trip(make_tier, writer_tp, reader_tp)
     assert len(results) == 1 and results[0].success
     for k, row in zip(keys, expected, strict=True):
         assert (
-            shared_objects[writer._file_mapper.get_file_name(k)]
-            == row.numpy().tobytes()
+            shared_objects[writer.file_mapper.get_file_name(k)] == row.numpy().tobytes()
         )
 
     reader_tensor = torch.zeros((4, chunk_bytes), dtype=torch.uint8)
@@ -1533,8 +1532,8 @@ def test_obj_tier_cross_tp_canonical_round_trip(make_tier, writer_tp, reader_tp)
         primary_kv_view=memoryview(reader_tensor.numpy()),
         shared_objects=shared_objects,
     )
-    assert [reader._file_mapper.get_file_name(k) for k in keys] == [
-        writer._file_mapper.get_file_name(k) for k in keys
+    assert [reader.file_mapper.get_file_name(k) for k in keys] == [
+        writer.file_mapper.get_file_name(k) for k in keys
     ]
     assert lookup_and_wait(reader, keys) == [LookupResult.HIT] * 2
     reader.submit_load(make_job(2, keys, [3, 2]))
@@ -1569,7 +1568,7 @@ def test_obj_tier_direct_head_sharded_misses_across_tp_sizes(make_tier):
     assert len(results) == 1 and results[0].success
     for k, row in zip(keys, direct_payload, strict=True):
         assert (
-            shared_objects[direct_writer._file_mapper.get_file_name(k)]
+            shared_objects[direct_writer.file_mapper.get_file_name(k)]
             == row.numpy().tobytes()
         )
 
@@ -1601,10 +1600,10 @@ def test_obj_tier_direct_head_sharded_misses_across_tp_sizes(make_tier):
         ),
         shared_objects=shared_objects,
     )
-    assert direct_tp2._file_mapper.base_path != direct_writer._file_mapper.base_path
-    assert direct_tp2._file_mapper.get_run_config()["tp_size"] == 2
+    assert direct_tp2.file_mapper.base_path != direct_writer.file_mapper.base_path
+    assert direct_tp2.file_mapper.get_run_config()["tp_size"] == 2
     assert lookup_and_wait(direct_tp2, keys) == [LookupResult.MISS] * 2
-    assert canon_reader._file_mapper.base_path != direct_writer._file_mapper.base_path
+    assert canon_reader.file_mapper.base_path != direct_writer.file_mapper.base_path
     assert lookup_and_wait(canon_reader, keys) == [LookupResult.MISS] * 2
 
 
@@ -1633,7 +1632,7 @@ def test_obj_tier_canonical_isolates_incompatible_kv_layouts(make_tier):
     assert len(results) == 1 and results[0].success
     for k, row in zip(keys, canon_payload, strict=True):
         assert (
-            shared_objects[canon_writer._file_mapper.get_file_name(k)]
+            shared_objects[canon_writer.file_mapper.get_file_name(k)]
             == row.numpy().tobytes()
         )
 
@@ -1657,12 +1656,11 @@ def test_obj_tier_canonical_isolates_incompatible_kv_layouts(make_tier):
     assert torch.equal(canon_nhd_tensor[[1, 0]], canon_payload)
 
     assert (
-        canon_hnd_reader._file_mapper.base_path
-        != canon_nhd_reader._file_mapper.base_path
+        canon_hnd_reader.file_mapper.base_path != canon_nhd_reader.file_mapper.base_path
     )
     assert (
-        canon_hnd_reader._file_mapper.fields["canonical_format"]
-        != canon_nhd_reader._file_mapper.fields["canonical_format"]
+        canon_hnd_reader.file_mapper.fields["canonical_format"]
+        != canon_nhd_reader.file_mapper.fields["canonical_format"]
     )
     assert lookup_and_wait(canon_hnd_reader, keys) == [LookupResult.MISS] * 2
 
@@ -1700,10 +1698,10 @@ def test_obj_tier_eviction_and_cross_tp_restart_promotion(manager_lock):
         evict_keys=[key(72), key(73)],
         expected=expected,
     )
-    assert tiers[0]._file_mapper.base_path == tiers[1]._file_mapper.base_path
+    assert tiers[0].file_mapper.base_path == tiers[1].file_mapper.base_path
     for k, row in zip(target_keys, expected, strict=True):
         assert (
-            shared_objects[tiers[0]._file_mapper.get_file_name(k)]
+            shared_objects[tiers[0].file_mapper.get_file_name(k)]
             == row.numpy().tobytes()
         )
 
@@ -1742,8 +1740,13 @@ def test_split_rows_stage_through_whole_objects():
     try:
         keys = [key(1), key(2), key(3)]
         tier.submit_store(make_job(1, keys, [3, 1, 4]))
+        # Only two of four staging rows remain until the store completes.
+        tier.submit_store(make_job(3, keys, [2, 3, 5]))
         tier.drain_jobs()
-        assert [r.success for r in tier.get_finished_jobs()] == [True]
+        assert {r.job_id: r.success for r in tier.get_finished_jobs()} == {
+            1: True,
+            3: False,
+        }
         assert sorted(objects.values()) == sorted(expected[row] for row in (3, 1, 4))
 
         buffer[:] = 0
