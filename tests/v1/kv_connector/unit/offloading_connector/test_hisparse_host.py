@@ -84,10 +84,14 @@ class ScriptedTier(SecondaryTierManager):
         job: TransferJob,
         success: bool = True,
         deferred_release: threading.Event | None = None,
+        successful_keys: tuple[OffloadKey, ...] | None = None,
     ) -> None:
         self.finished.append(
             JobResult(
-                job_id=job.job_id, success=success, deferred_release=deferred_release
+                job_id=job.job_id,
+                success=success,
+                deferred_release=deferred_release,
+                successful_keys=successful_keys,
             )
         )
 
@@ -476,8 +480,9 @@ def test_host_pool_keeps_an_idle_engine_stepping_for_peers():
         s.manager.shutdown()
 
 
-@pytest.mark.parametrize("success", [True, False])
-def test_restores_and_promotions_of_a_request_share_one_job(success):
+@pytest.mark.parametrize("host_ok", [True, False])
+@pytest.mark.parametrize("indexer_ok", [True, False])
+def test_restores_and_promotions_of_a_request_share_one_job(host_ok, indexer_ok):
     """A peer serves a request's loads as one round (a P/D prefiller has only
     one), so host restores and primary promotions from a tier are one job."""
     s = Setup()
@@ -486,15 +491,33 @@ def test_restores_and_promotions_of_a_request_share_one_job(success):
     s.positions[indexer_key] = BLOCK_SIZE
     s.tier.keys.update((host_key, indexer_key))
 
+    free = s.pool.get_num_free_blocks()
     assert s.manager.commit_hits([host_key, indexer_key], s.req_context())
     s.end_step()
 
     (job,) = s.tier.loads
     rows = dict(zip(job.keys, job.chunk_ids.tolist()))
     assert rows[indexer_key] < NUM_PRIMARY_CHUNKS <= rows[host_key]
-    s.tier.finish(job, success=success)
+    success = host_ok and indexer_ok
+    release = threading.Event() if host_ok != indexer_ok else None
+    outcomes = {host_key: host_ok, indexer_key: indexer_ok}
+    s.tier.finish(
+        job,
+        success=success,
+        successful_keys=None if success else tuple(k for k in job.keys if outcomes[k]),
+        deferred_release=release,
+    )
+    if release is not None:
+        # Check partial residency without a second chance to fetch from the tier.
+        s.tier.keys.clear()
     s.end_step()
-    hit = LookupResult.HIT if success else LookupResult.MISS
-    assert s.manager.lookup(host_key, s.req_context()) is hit
-    assert s.manager.lookup(indexer_key, s.req_context()) is hit
-    assert (s.cached(0) is not None) is success
+    for key, ok in outcomes.items():
+        expected = LookupResult.HIT if ok else LookupResult.MISS
+        assert s.manager.lookup(key, s.req_context()) is expected
+    assert (s.cached(0) is not None) is host_ok
+    if release is not None:
+        assert s.pool.get_num_free_blocks() == free - 1
+        release.set()
+        s.manager.commit_hits((), s.req_context())
+        s.end_step()
+        assert s.pool.get_num_free_blocks() == free

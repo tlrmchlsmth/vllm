@@ -21,7 +21,6 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
-from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.tiering.backpressure import BackpressureDetector
 from vllm.v1.kv_offload.tiering.base import (
     JobId,
@@ -145,7 +144,7 @@ class ObjAsyncLookupManager(AsyncLookupManager):
                 _PROBE_ADDR,
                 _PROBE_LEN,
                 _PROBE_DEV_ID,
-                self._tier._file_mapper.get_file_name(k),
+                self._tier.file_mapper.get_file_name(k),
             )
             for k in keys
         ]
@@ -204,6 +203,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup, StorageTier):
             access_mode=access_mode,
             enable_kv_events=enable_kv_events,
             locality=locality,
+            root_dir=f"{prefix}/" if prefix else "",
         )
         if client not in _CLIENTS:
             raise ValueError(
@@ -225,14 +225,6 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup, StorageTier):
         # during drain_jobs().
         self._pending_results: list[JobResult] = []
         self._primary_reg = None
-        root_dir = f"{prefix}/" if prefix else ""
-        # Opt in; FileMapper enables it only for a parallelism-invariant block.
-        self._file_mapper = FileMapper.from_offloading_spec(
-            root_dir,
-            offloading_spec,
-            blocks_per_file=offloading_spec.blocks_per_chunk,
-            parallel_agnostic=True,
-        )
         self._next_obj_dev_id: int = 1  # dev_id=0 is reserved for _exists() probes
 
         self._dram_prepped_handle: nixl_prepped_dlist_handle | None = None
@@ -333,7 +325,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup, StorageTier):
                 0,
                 self.kv_rows.row_nbytes(row),
                 dev_id,
-                self._file_mapper.get_file_name(key),
+                self.file_mapper.get_file_name(key),
             )
             for dev_id, (key, row) in enumerate(
                 zip(job.keys, rows), self._next_obj_dev_id

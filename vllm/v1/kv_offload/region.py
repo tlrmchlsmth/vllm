@@ -82,6 +82,12 @@ class KVRegion:
             for segment in self.segments
         ]
 
+    def row_pieces(self, row: int) -> list[memoryview]:
+        return [
+            self.buffer[offset : offset + nbytes]
+            for offset, nbytes in self.row_spans(row)
+        ]
+
 
 class KVRows:
     """The rows of several regions, numbered consecutively: region `i`'s
@@ -115,8 +121,4 @@ class KVRows:
     def row_pieces(self, row: int) -> list[memoryview]:
         """Writable views of each piece of `row`, in order."""
         index, local = self.locate(row)
-        region = self.regions[index]
-        return [
-            region.buffer[offset : offset + nbytes]
-            for offset, nbytes in region.row_spans(local)
-        ]
+        return self.regions[index].row_pieces(local)

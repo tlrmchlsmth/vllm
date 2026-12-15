@@ -18,16 +18,13 @@ import json
 import os
 from collections.abc import Iterable
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 from typing_extensions import override
 
 from vllm.logger import init_logger
-from vllm.v1.kv_offload.base import (
-    ReqContext,
-)
+from vllm.v1.kv_offload.base import ReqContext
 from vllm.v1.kv_offload.config import OffloadAccessMode
-from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.lookup import FsAsyncLookupManager
 from vllm.v1.kv_offload.tiering.backpressure import BackpressureDetector
 from vllm.v1.kv_offload.tiering.base import (
@@ -53,6 +50,13 @@ logger = init_logger(__name__)
 
 # How long a load worker waits on the manager lock between drain checks.
 _MANAGER_LOCK_POLL_S: float = 0.5
+
+
+class _FileBatch(NamedTuple):
+    paths: list[str]
+    rows: list[list[memoryview]]
+    use_o_direct: bool
+    nbytes: int
 
 
 class FileSystemTierManager(StorageTier):
@@ -118,6 +122,7 @@ class FileSystemTierManager(StorageTier):
             access_mode=access_mode,
             enable_kv_events=enable_kv_events,
             locality=locality,
+            root_dir=root_dir,
         )
 
         # Fatal errors recorded by FS worker threads.
@@ -133,14 +138,6 @@ class FileSystemTierManager(StorageTier):
         # their rows; stores count the rows actually written (set by the pool
         # worker, same ordering as _load_progress).
         self._job_bytes: dict[JobId, int] = {}
-
-        # Opt in; FileMapper enables it only for a parallelism-invariant block.
-        self.file_mapper = FileMapper.from_offloading_spec(
-            root_dir=root_dir,
-            offloading_spec=offloading_spec,
-            blocks_per_file=offloading_spec.blocks_per_chunk,
-            parallel_agnostic=True,
-        )
 
         config_path = self.file_mapper.get_config_file_path()
 
@@ -185,20 +182,30 @@ class FileSystemTierManager(StorageTier):
         # Set while drain_jobs() / shutdown waits on the pool
         self._draining = False
 
+    def _file_batch(self, job: TransferJob) -> _FileBatch:
+        """Resolve paths and row layout on the I/O worker."""
+        paths = [self.file_mapper.get_file_name(key) for key in job.keys]
+        rows = []
+        use_o_direct = True
+        nbytes = 0
+        for row in job.chunk_ids.tolist():
+            index, local = self.kv_rows.locate(row)
+            region = self.kv_rows.regions[index]
+            rows.append(region.row_pieces(local))
+            use_o_direct &= self._region_o_direct[index]
+            nbytes += region.row_nbytes
+        assert len(paths) == len(rows)
+        return _FileBatch(paths, rows, use_o_direct, nbytes)
+
     @override
     def submit_store(self, job_metadata: TransferJob) -> None:
         job_id = job_metadata.job_id
-        keys = list(job_metadata.keys)
         self._store_jobs[job_id] = job_metadata
-        paths = [self.file_mapper.get_file_name(key) for key in keys]
-        chunk_ids = job_metadata.chunk_ids.tolist()
-        nbytes = self._rows_nbytes(chunk_ids)
-        use_o_direct = self._rows_o_direct(chunk_ids)
 
         def store_task() -> None:
-            rows = [self.kv_rows.row_pieces(cid) for cid in chunk_ids]
-            num_written = batch_store_block(paths, rows, use_o_direct)
-            self._job_bytes[job_id] = nbytes * num_written // max(len(rows), 1)
+            batch = self._file_batch(job_metadata)
+            written = batch_store_block(batch.paths, batch.rows, batch.use_o_direct)
+            self._job_bytes[job_id] = batch.nbytes * written // max(len(batch.rows), 1)
 
         self._pool.enqueue_store(job_id, 1, [store_task])
 
@@ -221,18 +228,11 @@ class FileSystemTierManager(StorageTier):
                 self._load_job_keys[job_id] = []
                 return
 
-            keys = list(job_metadata.keys)
-            self._load_job_keys[job_id] = list(keys)
-            # TODO (varun): Path generation is expensive. Consider doing in
-            # Scheduler thread.
-            paths = [self.file_mapper.get_file_name(k) for k in keys]
-            chunk_ids = job_metadata.chunk_ids.tolist()
-            assert len(paths) == len(chunk_ids)
-            self._job_bytes[job_id] = self._rows_nbytes(chunk_ids)
-            rows = [self.kv_rows.row_pieces(cid) for cid in chunk_ids]
-
+            self._load_job_keys[job_id] = list(job_metadata.keys)
+            batch = self._file_batch(job_metadata)
+            self._job_bytes[job_id] = batch.nbytes
             try:
-                batch_load_block(paths, rows, self._rows_o_direct(chunk_ids))
+                batch_load_block(batch.paths, batch.rows, batch.use_o_direct)
             except OSError as exc:
                 # Runs on the pool worker thread. Record how many blocks loaded
                 # before the failure so get_finished_jobs can keep them; this
@@ -244,7 +244,7 @@ class FileSystemTierManager(StorageTier):
                 # the C and Python load paths.
                 logger.debug(
                     "Load of %d blocks for job %s failed at block %d: %s",
-                    len(paths),
+                    len(batch.paths),
                     job_id,
                     num_succeeded,
                     exc,
@@ -252,21 +252,6 @@ class FileSystemTierManager(StorageTier):
                 raise
 
         self._pool.enqueue_load(job_id, 1, [load_task])
-
-    def _rows_nbytes(self, rows: list[int]) -> int:
-        """Bytes in `rows`; rows outside kv_rows fail in the I/O task."""
-        kv_rows = self.kv_rows
-        return sum(
-            kv_rows.row_nbytes(row) for row in rows if 0 <= row < kv_rows.num_rows
-        )
-
-    def _rows_o_direct(self, rows: list[int]) -> bool:
-        kv_rows = self.kv_rows
-        return all(
-            self._region_o_direct[kv_rows.locate(row)[0]]
-            for row in rows
-            if 0 <= row < kv_rows.num_rows
-        )
 
     @override
     def get_finished_jobs(self) -> Iterable[JobResult]:

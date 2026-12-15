@@ -14,6 +14,7 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.tiering.backpressure import BackpressureDetector
 from vllm.v1.kv_offload.tiering.base import (
     JobId,
@@ -45,12 +46,19 @@ class StorageTier(SecondaryTierManager):
         access_mode: OffloadAccessMode | str,
         enable_kv_events: bool,
         locality: str | None,
+        root_dir: str,
     ) -> None:
         super().__init__(
             offloading_spec, parent_ctx, tier_type, backpressure_detector, access_mode
         )
         self.locality = Locality(locality) if locality is not None else None
 
+        self.file_mapper = FileMapper.from_offloading_spec(
+            root_dir=root_dir,
+            offloading_spec=offloading_spec,
+            blocks_per_file=offloading_spec.blocks_per_chunk,
+            parallel_agnostic=True,
+        )
         self.events: list[OffloadingEvent] | None = None
         if enable_kv_events:
             if offloading_spec.kv_events_config.enable_kv_cache_events:
