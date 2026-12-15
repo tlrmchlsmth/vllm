@@ -401,6 +401,26 @@ def test_finished_request_waits_for_its_host_publication():
     s.tier.on_request_finished.assert_called_once()
 
 
+def test_reset_finishes_request_waiting_for_publication_once(monkeypatch):
+    # Only the pending publication should keep the engine stepping.
+    monkeypatch.setattr(ScriptedTier, "tolerates_off_thread_polling", False)
+    s = Setup()
+    s.tier.on_request_finished = MagicMock()
+    s.pending_publications.add(s.request.request_id)
+    s.manager.on_request_finished(s.req_context())
+    assert s.manager.has_pending_work()
+
+    s.manager.reset_cache()
+    s.manager.on_reset_flushed()
+    s.pending_publications.clear()
+    (block,) = s.publish(1)
+    assert block.ref_cnt == 1
+    s.end_step()
+    s.tier.on_request_finished.assert_called_once()
+    assert not s.tier.stores
+    assert not s.manager.has_pending_work()
+
+
 def test_off_thread_calls_never_touch_the_host_pool():
     """The KV cache manager uses the pool without the manager lock: other
     threads see published blocks as pending and their releases wait for the
