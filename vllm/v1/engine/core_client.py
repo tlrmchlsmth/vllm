@@ -1561,12 +1561,17 @@ class AsyncMPClient(MPClient):
         except Exception as e:
             result = FaultToleranceResult(ft_request.request_id, False, str(e))
 
-        if not result.success and not is_pause:
-            # Status pushes replace the cached entry; re-read before recording.
-            status = self._engine_status[self.engine_ranks_managed[0]]
-            status["ft_state"] = "failed"
-            status["last_ft_request_id"] = result.request_id
-            status["ft_error"] = result.reason
+        if not result.success:
+            # A fenced pause has no status push. Report its refusal unless
+            # a status push or a new recovery superseded the pause.
+            current = self._engine_status[self.engine_ranks_managed[0]]
+            if is_pause and (
+                current is not status or current.get("ft_state") == "recovering"
+            ):
+                return result
+            current["ft_state"] = "failed"
+            current["last_ft_request_id"] = result.request_id
+            current["ft_error"] = result.reason
 
         return result
 
