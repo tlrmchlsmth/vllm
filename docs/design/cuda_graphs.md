@@ -217,7 +217,7 @@ CUDA graphs: 88 steps, 100.0% eager (configured FULL_AND_PIECEWISE, PIECEWISE pr
 | ---- | ------- | ----- | ----- | ---------- | ---------- | ------- |
 | NONE | decode  | 83    | 94.3% | 768        | 768        | 0.0%    |
 | NONE | prefill | 5     | 5.7%  | 6243       | 8097       | 0.0%    |
-5 of 5 eager steps had more tokens than max_prefill_cudagraph_capture_tokens=512.
+88 of 88 eager steps had more tokens than max_prefill_cudagraph_capture_tokens=512.
 ```
 
 This interval comes from Qwen4-35B-A3B with MTP (`num_speculative_tokens=3`) on H200, at 192 concurrent requests with prefill graphs limited to 512 tokens.
@@ -229,7 +229,7 @@ This interval comes from Qwen4-35B-A3B with MTP (`num_speculative_tokens=3`) on 
 
 The configured limits are those of [Cudagraph Capture](torch_compile.md#cudagraph-capture). What to look at:
 
-* **`NONE` rows** are the usual cause of a throughput plateau. A step with more tokens than `max_prefill_cudagraph_capture_tokens` fits no prefill graph. If it is also a decode step, it exceeded the FULL decode graph limits too. The last line of the summary counts these steps. In the example, the 768-token decode batches (192 requests × 4 tokens) exceed both the 128-request decode limit and the 512-token prefill limit. Raising `max_prefill_cudagraph_capture_tokens` to 2048 lets them replay PIECEWISE graphs. Long prompt chunks near `max_num_batched_tokens` often stay eager, which costs little while their share is small.
+* **`NONE` rows** are the usual cause of a throughput plateau. A step with more tokens than `max_prefill_cudagraph_capture_tokens` fits no prefill graph. If it is also a decode step, it exceeded the FULL decode graph limits too. The last line counts eager steps above the token limit across both batch kinds. Here, all five prefill steps exceed 512 tokens, and the 768-token decode batches (192 requests × 4 tokens) exceed both the 128-request decode limit and the 512-token prefill limit. Raising `max_prefill_cudagraph_capture_tokens` to 2048 lets them replay PIECEWISE graphs. Long prompt chunks near `max_num_batched_tokens` often stay eager, which costs little while their share is small.
 * **`NONE` steps within the limits** ran eagerly for another reason, for example when the batch schedules encoder inputs of an encoder-decoder model.
 * **`PIECEWISE` decode rows** are decode batches above the FULL decode graph limits (`max_decode_cudagraph_capture_requests`, `max_decode_cudagraph_capture_tokens`), replaying the prefill graphs instead. This is usually cheap. Wider FULL decode graphs cost graph memory, which comes out of the KV cache.
 * **High padding** means the captured sizes are coarse around the batch sizes the workload hits. Explicit `prefill_cudagraph_capture_token_sizes` or `decode_cudagraph_capture_request_sizes` can fit them better.
