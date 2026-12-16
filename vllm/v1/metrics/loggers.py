@@ -72,8 +72,11 @@ class StatLoggerBase(ABC):
         iteration_stats: IterationStats | None,
         mm_cache_stats: MultiModalCacheStats | None = None,
         engine_idx: int = 0,
-        lora_load_event: LoRALoadEvent | None = None,
     ): ...
+
+    # Keep record compatible with plugins that predate LoRA events.
+    def record_lora_load_event(self, event: LoRALoadEvent, engine_idx: int):  # noqa: B027
+        pass
 
     @abstractmethod
     def log_engine_initialized(self): ...
@@ -232,7 +235,6 @@ class LoggingStatLogger(StatLoggerBase):
         iteration_stats: IterationStats | None,
         mm_cache_stats: MultiModalCacheStats | None = None,
         engine_idx: int = 0,
-        lora_load_event: LoRALoadEvent | None = None,
     ):
         """Log Stats to standard output."""
         if iteration_stats:
@@ -400,7 +402,6 @@ class AggregatedLoggingStatLogger(LoggingStatLogger, AggregateStatLoggerBase):
         iteration_stats: IterationStats | None,
         mm_cache_stats: MultiModalCacheStats | None = None,
         engine_idx: int = 0,
-        lora_load_event: LoRALoadEvent | None = None,
     ):
         if engine_idx not in self.engine_indexes:
             logger.warning("Unexpected engine_idx: %d", engine_idx)
@@ -411,7 +412,6 @@ class AggregatedLoggingStatLogger(LoggingStatLogger, AggregateStatLoggerBase):
             iteration_stats,
             mm_cache_stats=mm_cache_stats,
             engine_idx=engine_idx,
-            lora_load_event=lora_load_event,
         )
         if scheduler_stats is not None:
             self.last_scheduler_stats_dict[engine_idx] = scheduler_stats
@@ -470,7 +470,6 @@ class PerEngineStatLoggerAdapter(AggregateStatLoggerBase):
         iteration_stats: IterationStats | None,
         mm_cache_stats: MultiModalCacheStats | None = None,
         engine_idx: int = 0,
-        lora_load_event: LoRALoadEvent | None = None,
     ):
         if engine_idx not in self.per_engine_stat_loggers:
             logger.warning("Unexpected engine_idx: %d", engine_idx)
@@ -480,8 +479,14 @@ class PerEngineStatLoggerAdapter(AggregateStatLoggerBase):
             iteration_stats,
             mm_cache_stats=mm_cache_stats,
             engine_idx=engine_idx,
-            lora_load_event=lora_load_event,
         )
+
+    def record_lora_load_event(self, event: LoRALoadEvent, engine_idx: int):
+        # Route the optional hook to the same engine as its stats.
+        if engine_idx in self.per_engine_stat_loggers:
+            self.per_engine_stat_loggers[engine_idx].record_lora_load_event(
+                event, engine_idx
+            )
 
     def log(self):
         for per_engine_stat_logger in self.per_engine_stat_loggers.values():
@@ -1137,6 +1142,10 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             metrics_info["engine"] = str(engine_index)
             info_gauge.labels(**metrics_info).set(1)
 
+    def record_lora_load_event(self, event: LoRALoadEvent, engine_idx: int):
+        # Direct record callers and manager dispatch share one observer.
+        self.lora_prom.observe_load_event(event, engine_idx)
+
     def record(
         self,
         scheduler_stats: SchedulerStats | None,
@@ -1147,7 +1156,7 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
     ):
         """Log to prometheus."""
         if lora_load_event is not None:
-            self.lora_prom.observe_load_event(lora_load_event, engine_idx)
+            self.record_lora_load_event(lora_load_event, engine_idx)
         if scheduler_stats is not None:
             self.counter_num_preempted_reqs[engine_idx].inc(
                 scheduler_stats.num_preempted_reqs
@@ -1427,8 +1436,10 @@ class StatLoggerManager:
                 iteration_stats,
                 mm_cache_stats=mm_cache_stats,
                 engine_idx=engine_idx,
-                lora_load_event=lora_load_event,
             )
+            # Legacy plugins accept only the original stats arguments.
+            if lora_load_event is not None:
+                stat_logger.record_lora_load_event(lora_load_event, engine_idx)
 
     def record_sleep_state(self, sleep: int = 0, level: int = 0):
         for logger in self.stat_loggers:
