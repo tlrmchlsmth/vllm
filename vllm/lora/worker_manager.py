@@ -214,7 +214,6 @@ class WorkerLoRAManager:
         except Exception as e:
             raise e
 
-        self._adapter_names[lora_request.lora_int_id] = lora_request.lora_name
         return lora
 
     def add_dummy_lora(self, lora_request: LoRARequest, rank: int) -> bool:
@@ -272,8 +271,18 @@ class WorkerLoRAManager:
         # One-time per adapter
         with gpu_sync_allowed():
             loaded_adapter = self._timed_load_adapter(adapter_request)
-            loaded = self._adapter_manager.add_adapter(loaded_adapter)
+            loaded = self._register_adapter(loaded_adapter, adapter_request)
             self._timed_activate_adapter(adapter_request)
+        return loaded
+
+    def _register_adapter(self, adapter: LoRAModel, request: LoRARequest) -> bool:
+        loaded = self._adapter_manager.add_adapter(adapter)
+        if loaded:
+            self._adapter_names[adapter.id] = request.lora_name
+            # Non-output pipeline ranks may never drain a load event.
+            if len(self._adapter_names) > self._adapter_manager.capacity:
+                for stale_id in self._adapter_names.keys() - self.list_adapters():
+                    del self._adapter_names[stale_id]
         return loaded
 
     def _timed_load_adapter(self, lora_request: LoRARequest) -> LoRAModel:
@@ -415,7 +424,7 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
                     assert isinstance(self._adapter_manager, LRUCacheLoRAModelManager)
                     self._adapter_manager.remove_oldest_adapter()
                 # Then add the new adapter to the cache
-                loaded = self._adapter_manager.add_adapter(lora)
+                loaded = self._register_adapter(lora, lora_request)
             else:
                 # If the lora is already loaded, just touch it to
                 # update its position in the caches
