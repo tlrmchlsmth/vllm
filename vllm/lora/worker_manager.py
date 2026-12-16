@@ -273,26 +273,29 @@ class WorkerLoRAManager:
         with gpu_sync_allowed():
             loaded_adapter = self._timed_load_adapter(adapter_request)
             loaded = self._adapter_manager.add_adapter(loaded_adapter)
-            self._timed_activate_adapter(adapter_request)
+            self._timed_activate_adapter(
+                adapter_request.lora_int_id, adapter_request.lora_name
+            )
         return loaded
 
     def _timed_load_adapter(self, lora_request: LoRARequest) -> LoRAModel:
         start = time.perf_counter()
         lora = self._load_adapter(lora_request)
-        self._record_load_timing(lora_request, "load", start)
+        self._record_load_timing(lora_request.lora_name, "load", start)
         return lora
 
-    def _timed_activate_adapter(self, lora_request: LoRARequest) -> None:
+    # Pin RPCs have an adapter ID and cached name but no request.
+    def _timed_activate_adapter(self, adapter_id: int, adapter_name: str) -> None:
         start = time.perf_counter()
-        if self._adapter_manager.activate_adapter(lora_request.lora_int_id):
-            self._record_load_timing(lora_request, "activate", start)
+        if self._adapter_manager.activate_adapter(adapter_id):
+            self._record_load_timing(adapter_name, "activate", start)
 
     def _record_load_timing(
-        self, lora_request: LoRARequest, transition: LoRATransition, start: float
+        self, adapter_name: str, transition: LoRATransition, start: float
     ) -> None:
         self._load_timings.append(
             LoRALoadTiming(
-                adapter_name=lora_request.lora_name,
+                adapter_name=adapter_name,
                 transition=transition,
                 seconds=time.perf_counter() - start,
             )
@@ -388,6 +391,16 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
         for lora_id in sorted(loras_map):
             self.add_adapter(loras_map[lora_id])
 
+    def pin_adapter(self, adapter_id: int) -> bool:
+        # Promote CPU-only adapters through the timer before pinning can
+        # activate them internally. Leave missing IDs to pin_adapter.
+        state = self._adapter_manager.get_loaded_state()
+        if adapter_id in state.registered_ids and adapter_id not in state.active_ids:
+            self._timed_activate_adapter(
+                adapter_id, self._adapter_names.get(adapter_id, str(adapter_id))
+            )
+        return super().pin_adapter(adapter_id)
+
     def add_adapter(self, lora_request: LoRARequest) -> bool:
         # Note that this method is not thread-safe. It may be invoked multiple
         # times for the same adapter when using multiple API servers.
@@ -423,5 +436,7 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
                     self._adapter_manager.get_adapter(lora_request.lora_int_id)
                     is not None
                 )
-            self._timed_activate_adapter(lora_request)
+            self._timed_activate_adapter(
+                lora_request.lora_int_id, lora_request.lora_name
+            )
         return loaded
