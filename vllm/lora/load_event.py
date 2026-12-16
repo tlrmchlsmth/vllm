@@ -3,9 +3,13 @@
 """LoRA adapter residency, sent from workers to frontends. Mirrored by
 `rust/src/engine-core-client/src/protocol/lora.rs`."""
 
+from collections import deque
 from typing import Literal
 
 import msgspec
+
+# Bound undrained transitions equally on workers and in-process engines.
+MAX_PENDING_LOAD_TIMINGS = 1024
 
 LoRATransition = Literal["load", "activate"]
 
@@ -46,3 +50,19 @@ class LoRALoadEvent(
 
     load_times: list[LoRALoadTiming] = []
     """Adapter transitions completed since the previous event, in order."""
+
+
+class PendingLoRALoadEvent:
+    """Keep the latest snapshot and the newest timings between outputs."""
+
+    def __init__(self, event: LoRALoadEvent):
+        self._timings: deque[LoRALoadTiming] = deque(maxlen=MAX_PENDING_LOAD_TIMINGS)
+        self.update(event)
+
+    def update(self, event: LoRALoadEvent) -> None:
+        # Adapter RPCs can arrive repeatedly before the next inference step.
+        self._snapshot = msgspec.structs.replace(event, load_times=[])
+        self._timings.extend(event.load_times)
+
+    def take(self) -> LoRALoadEvent:
+        return msgspec.structs.replace(self._snapshot, load_times=list(self._timings))
