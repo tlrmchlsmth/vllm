@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import torch
-from torch.distributed import ProcessGroup, all_gather
+from torch.distributed import ProcessGroup
 
 from vllm.distributed.eplb.eplb_communicator import EplbCommunicator
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent, device_stream
@@ -20,7 +20,6 @@ from vllm.distributed.eplb.migration_scheduler import (
 )
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
-from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d
 
 logger = init_logger(__name__)
@@ -212,11 +211,10 @@ def _execute_migration_batch(
     expert_weights_buffers: Sequence[torch.Tensor],
     communicator: EplbCommunicator,
     layer_idx: int,
-    recv_rows: list[dict[int, int]] | None,
 ) -> None:
     """Execute one batch of rank-pair-disjoint expert transfers."""
     # NIXL drains its transfer context in execute(), so each batch restores it.
-    communicator.set_transfer_context(old_indices, layer_idx, recv_rows)
+    communicator.set_transfer_context(old_indices, layer_idx)
     for flow in batch:
         if flow.src_rank == ep_rank:
             for expert_id in flow.expert_ids:
@@ -262,13 +260,6 @@ def _execute_migration_batches(
     base = ep_rank * num_local_experts
     old_rows = _first_rows(old_indices[base : base + num_local_experts])
     new_rows = _first_rows(new_indices[base : base + num_local_experts])
-    # Batched receives land in each expert's first new row (see new_rows).
-    recv_rows = None
-    if communicator.needs_recv_rows:
-        recv_rows = [
-            _first_rows(new_indices[b : b + num_local_experts])
-            for b in range(0, new_indices.shape[0], num_local_experts)
-        ]
     for batch in batches:
         _execute_migration_batch(
             batch=batch,
@@ -280,7 +271,6 @@ def _execute_migration_batches(
             expert_weights_buffers=expert_weights_buffers,
             communicator=communicator,
             layer_idx=layer_idx,
-            recv_rows=recv_rows,
         )
 
 
@@ -327,7 +317,7 @@ def move_to_buffer(
             global-to-local assignments after rebalance.
         expert_weights: Original expert weights for the layer.
         expert_weights_buffers: Intermediate buffers (one per tensor).
-        stream: CUDA/XPU stream for async copies (can be None for sync mode).
+        stream: Device stream for copies.
         ep_rank: Rank of this process in expert parallel group.
         communicator: EplbCommunicator instance for P2P communication.
         layer_idx: Index of the MoE layer being transferred.
@@ -418,16 +408,7 @@ def move_to_buffer(
         )
         return transfer_metadata
 
-    recv_rows: list[dict[int, int]] | None = None
-    if communicator.needs_recv_rows:
-        recv_rows = []
-        for start in range(0, old_indices.shape[0], num_local_experts):
-            experts, rows = _remote_recv_rows(
-                old_indices[start : start + num_local_experts],
-                new_indices[start : start + num_local_experts],
-            )
-            recv_rows.append(dict(zip(experts.tolist(), rows.tolist())))
-    communicator.set_transfer_context(old_indices, layer_idx, recv_rows)
+    communicator.set_transfer_context(old_indices, layer_idx)
 
     # 2. Post sends
     if send_count > 0:
@@ -612,9 +593,7 @@ def transfer_layer(
     expert_weights_buffer: Sequence[torch.Tensor],
     ep_group: ProcessGroup,
     communicator: EplbCommunicator,
-    is_profile: bool = False,
     stream: torch.Stream | None = None,
-    rank_mapping: dict[int, int] | None = None,
     layer_idx: int = 0,
     enable_migration_batching: bool = False,
     migration_batches: list[list[MigrationFlow]] | None = None,
@@ -633,11 +612,7 @@ def transfer_layer(
         expert_weights_buffer: Intermediate buffers (one per weight tensor).
         ep_group: The device process group for expert parallelism.
         communicator: EplbCommunicator instance for P2P communication.
-        is_profile (bool): If `True`, do not perform any actual weight copy.
-            This is used during profile run, where we only perform dummy
-            communications to reserve enough memory for the buffers.
-        stream: CUDA stream for async copies (can be None for sync mode).
-        rank_mapping: Optional rank mapping for elastic expert parallelism.
+        stream: Stream for device copies.
         layer_idx: Index of the MoE layer being transferred.
         enable_migration_batching: Schedule remote transfers in batches where
             each rank communicates with at most one peer.
@@ -649,29 +624,6 @@ def transfer_layer(
 
     """
     ep_size = ep_group.size()
-    if rank_mapping is not None:
-        # Add a layer dimension for compatibility with mapping functions
-        old_layer_indices_2d = old_layer_indices.unsqueeze(0)
-        new_layer_indices_2d = new_layer_indices.unsqueeze(0)
-
-        if len(rank_mapping) == ep_group.size():
-            # scale down
-            new_layer_indices_2d = _map_new_expert_indices_with_rank_mapping(
-                new_layer_indices_2d,
-                rank_mapping,
-            )
-        else:
-            # scale up
-            old_layer_indices_2d = _map_old_expert_indices_with_rank_mapping(
-                old_layer_indices_2d,
-                rank_mapping,
-                ep_group.size(),
-            )
-
-        # Remove the layer dimension
-        old_layer_indices = old_layer_indices_2d.squeeze(0)
-        new_layer_indices = new_layer_indices_2d.squeeze(0)
-
     assert old_layer_indices.shape == new_layer_indices.shape
     num_physical_experts = old_layer_indices.shape[0]
     assert len(expert_weights[0]) >= 1
@@ -694,201 +646,6 @@ def transfer_layer(
         enable_migration_batching=enable_migration_batching,
         migration_batches=migration_batches,
     )
-
-
-def rearrange_expert_weights_inplace(
-    old_global_expert_indices: torch.Tensor,
-    new_global_expert_indices: torch.Tensor,
-    expert_weights: Sequence[Sequence[torch.Tensor]],
-    expert_buffer: Sequence[torch.Tensor],
-    ep_group: ProcessGroup,
-    communicator: EplbCommunicator,
-    is_profile: bool = False,
-    rank_mapping: dict[int, int] | None = None,
-) -> None:
-    """Rearranges the expert weights in place according to the new expert indices.
-
-    The value of the indices arguments are logical indices of the experts,
-    while keys are physical.
-
-    Args:
-        old_global_expert_indices: Shape (num_moe_layers, num_physical_experts).
-        new_global_expert_indices: Shape (num_moe_layers, num_physical_experts).
-        expert_weights: A sequence of shape (num_moe_layers)(weight_count)
-            of tensors of shape (num_local_physical_experts, hidden_size_i).
-            For example, a linear layer may have up and down projection,
-            so weight_count = 2. Each weight's hidden size can be different.
-        expert_buffer: Pre-allocated receive buffer tensors (one per
-            weight tensor in a single layer).
-        ep_group: The device process group for expert parallelism.
-        communicator: EplbCommunicator instance for P2P communication.
-        is_profile (bool): If `True`, do not perform any actual weight copy.
-            This is used during profile run, where we only perform dummy
-            communications to reserve enough memory for the buffers.
-        rank_mapping: A dictionary mapping old rank to new rank.
-
-    """
-    if rank_mapping is not None:
-        if len(rank_mapping) == ep_group.size():
-            # scale down
-            new_global_expert_indices = _map_new_expert_indices_with_rank_mapping(
-                new_global_expert_indices,
-                rank_mapping,
-            )
-        else:
-            # scale up
-            old_global_expert_indices = _map_old_expert_indices_with_rank_mapping(
-                old_global_expert_indices,
-                rank_mapping,
-                ep_group.size(),
-            )
-
-    assert old_global_expert_indices.shape[1] == new_global_expert_indices.shape[1]
-
-    num_moe_layers, num_physical_experts = old_global_expert_indices.shape
-    assert len(expert_weights) == num_moe_layers
-    assert len(expert_weights[0]) >= 1
-
-    num_local_physical_experts = expert_weights[0][0].shape[0]
-    assert new_global_expert_indices.shape == (num_moe_layers, num_physical_experts)
-
-    ep_size = ep_group.size()
-    ep_rank = ep_group.rank()
-    assert num_physical_experts == ep_size * num_local_physical_experts
-
-    first_layer_weights = list(expert_weights[0])
-
-    if is_profile:
-        if communicator.needs_profile_buffer_reservation:
-            # Reserve NCCL communication buffers via a dummy all_gather, reusing
-            # the pre-allocated expert_buffer to avoid a duplicate full-layer
-            # allocation during profiling.
-            for weight, buffer in zip(first_layer_weights, expert_buffer):
-                dummy_recv_buffer = [buffer for _ in range(ep_size)]
-                torch.distributed.barrier(group=ep_group)
-                all_gather(
-                    dummy_recv_buffer,
-                    weight,
-                    group=ep_group,
-                )
-        return
-
-    weights_buffer = list(expert_buffer)
-
-    # The per-layer transfer plan is built in Python, so both maps have to
-    # come back to the host. Once per rearrangement.
-    with gpu_sync_allowed():
-        old_global_expert_indices_cpu = old_global_expert_indices.cpu().numpy()
-        new_global_expert_indices_cpu = new_global_expert_indices.cpu().numpy()
-
-    for layer_idx in range(num_moe_layers):
-        transfer_metadata = move_to_buffer(
-            num_local_experts=num_local_physical_experts,
-            old_indices=old_global_expert_indices_cpu[layer_idx],
-            new_indices=new_global_expert_indices_cpu[layer_idx],
-            expert_weights=expert_weights[layer_idx],
-            expert_weights_buffers=weights_buffer,
-            stream=None,
-            ep_rank=ep_rank,
-            communicator=communicator,
-            layer_idx=layer_idx,
-        )
-
-        move_from_buffer(
-            expert_weights=expert_weights[layer_idx],
-            expert_weights_buffers=weights_buffer,
-            transfer_metadata=transfer_metadata,
-            new_indices=new_global_expert_indices_cpu[layer_idx],
-            ep_rank=ep_rank,
-        )
-
-
-def _map_old_expert_indices_with_rank_mapping(
-    old_global_expert_indices: torch.Tensor,
-    rank_mapping: dict[int, int],
-    new_ep_size: int,
-) -> torch.Tensor:
-    """Map the old global expert indices to the new global expert indices.
-
-    Args:
-        old_global_expert_indices:
-            Shape (num_layers, old_ep_size * num_local_physical_experts).
-        rank_mapping: Mapping from old rank to new rank.
-        new_ep_size: New expert parallelism size.
-
-    Returns:
-        Mapped expert indices with shape
-        (num_layers, new_ep_size * num_local_physical_experts).
-
-    """
-    num_layers, old_num_physical_experts = old_global_expert_indices.shape
-    assert rank_mapping, "Rank mapping is required"
-
-    # Get sizes from parameters and rank_mapping
-    old_ep_size = len(rank_mapping)
-    num_local_physical_experts = old_num_physical_experts // old_ep_size
-    new_num_physical_experts = new_ep_size * num_local_physical_experts
-
-    # Create mapped tensor with new shape, initialized to -1
-    mapped_expert_indices = torch.full(
-        (num_layers, new_num_physical_experts),
-        fill_value=-1,
-        dtype=old_global_expert_indices.dtype,
-        device=old_global_expert_indices.device,
-    )
-
-    # Handle rank mapping (scale up/down with rank changes)
-    for old_rank in range(old_ep_size):
-        new_rank = rank_mapping.get(old_rank)
-        if new_rank is not None and new_rank >= 0 and new_rank < new_ep_size:
-            # This old rank exists in the new configuration
-            old_start_idx = old_rank * num_local_physical_experts
-            old_end_idx = (old_rank + 1) * num_local_physical_experts
-            new_start_idx = new_rank * num_local_physical_experts
-            new_end_idx = (new_rank + 1) * num_local_physical_experts
-
-            mapped_expert_indices[:, new_start_idx:new_end_idx] = (
-                old_global_expert_indices[:, old_start_idx:old_end_idx]
-            )
-        # If new_rank is None or >= new_ep_size, the experts remain -1
-        # (scale down case)
-
-    return mapped_expert_indices
-
-
-def _map_new_expert_indices_with_rank_mapping(
-    new_global_expert_indices: torch.Tensor,
-    rank_mapping: dict[int, int],
-) -> torch.Tensor:
-    num_layers, new_num_physical_experts = new_global_expert_indices.shape
-    assert rank_mapping, "Rank mapping is required"
-
-    # Get sizes from parameters and rank_mapping
-    old_ep_size = len(rank_mapping)
-    new_ep_size = sum(new_rank != -1 for new_rank in rank_mapping.values())
-    num_local_physical_experts = new_num_physical_experts // new_ep_size
-    old_num_physical_experts = old_ep_size * num_local_physical_experts
-
-    mapped_expert_indices = torch.full(
-        (num_layers, old_num_physical_experts),
-        fill_value=-1,
-        dtype=new_global_expert_indices.dtype,
-        device=new_global_expert_indices.device,
-    )
-
-    for old_rank in range(old_ep_size):
-        new_rank = rank_mapping[old_rank]
-        if new_rank >= 0 and new_rank < new_ep_size:
-            old_start_idx = old_rank * num_local_physical_experts
-            old_end_idx = (old_rank + 1) * num_local_physical_experts
-            new_start_idx = new_rank * num_local_physical_experts
-            new_end_idx = (new_rank + 1) * num_local_physical_experts
-
-            mapped_expert_indices[:, old_start_idx:old_end_idx] = (
-                new_global_expert_indices[:, new_start_idx:new_end_idx]
-            )
-
-    return mapped_expert_indices
 
 
 __all__ = ["transfer_layer", "move_from_buffer", "TransferMetadata"]

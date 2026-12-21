@@ -50,14 +50,12 @@ def test_ep_weight_filter_matches_unfiltered_with_eplb(
                 tensor_parallel_size=2,
                 enable_expert_parallel=True,
                 enable_eplb=True,
-                # A small window and interval make EPLB rebalance mid-generation;
-                # synchronous torch_nccl keeps the test independent of NIXL.
+                # A small window and interval make EPLB rebalance mid-generation.
                 eplb_config={
                     "num_redundant_experts": 2,
                     "window_size": 2,
                     "step_interval": 4,
-                    "use_async": False,
-                    "communicator": "torch_nccl",
+                    "communicator": "torch_gloo",
                 },
                 enable_ep_weight_filter=enable_ep_weight_filter,
                 max_model_len=2048,

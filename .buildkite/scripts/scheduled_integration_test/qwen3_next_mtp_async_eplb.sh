@@ -52,7 +52,7 @@ for BACK in "${BACKENDS[@]}"; do
     --enable-expert-parallel \
     --enable-eplb \
     --all2all-backend "$BACK" \
-    --eplb-config '{"window_size":200,"step_interval":600,"use_async":true}' \
+    --eplb-config '{"window_size":200,"step_interval":600}' \
     --speculative-config '{"method":"qwen3_next_mtp","num_speculative_tokens":1}' \
     --max-model-len 2048 \
     "${PLATFORM_ARGS[@]}" \

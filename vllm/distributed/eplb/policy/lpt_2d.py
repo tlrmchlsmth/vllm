@@ -260,7 +260,6 @@ class Lpt2dEplbPolicy(AbstractEplbPolicy):
     """Two-objective (decode / prefill) LPT placement with incremental moves."""
 
     needs_prefill_load = True
-    gates_itself = True
 
     full_replan_imbalance: float = 1.3
     """A layer whose decode or prefill imbalance exceeds this is planned from

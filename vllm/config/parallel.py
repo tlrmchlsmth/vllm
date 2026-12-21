@@ -47,9 +47,7 @@ DataParallelBackend = Literal["ray", "mp"]
 EPLBPolicyOption = Literal["default", "lpt_2d"]
 DCPCommBackend = Literal["ag_rs", "a2a", "flashinfer_a2a_fused"]
 DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap"]
-EPLBCommunicatorBackend = Literal[
-    "torch_nccl", "torch_gloo", "torch_xccl", "nixl", "pynccl", "symm_mem"
-]
+EPLBCommunicatorBackend = Literal["torch_gloo", "nixl"]
 All2AllBackend = Literal[
     "naive",
     "pplx",
@@ -215,11 +213,6 @@ class EPLBConfig:
     """
     Interval for logging the balancedness.
     """
-    use_async: bool = True
-    """Whether to use non-blocking EPLB. Async policy computation runs in a
-    persistent CPU subprocess per worker. The policy and its CPU inputs must
-    be serializable. Synchronous and profiling calls stay in the worker."""
-
     policy: EPLBPolicyOption | str | None = None
     """Built-in or platform-defined policy name. None selects the platform default
     ("default" on built-in platforms). Validated by the platform. "lpt_2d"
@@ -231,15 +224,9 @@ class EPLBConfig:
     communicator: EPLBCommunicatorBackend | str | None = None
     """
     Backend for EPLB expert weight communication:
-    - "torch_nccl": Use torch.distributed on the device process group
-    - "torch_gloo": Use torch.distributed gloo with CPU staging
-    - "torch_xccl": Use torch.distributed XCCL device P2P on XPU
-    - "nixl": Use NIXL with staged send/recv buffers
-    - "pynccl": Use PyNccl send/recv
-    - "symm_mem": Push expert rows over CUDA symmetric memory; needs all EP
-      ranks in one NVLink domain (MNNVL across nodes)
-    - None: Auto-select backend ("torch_xccl" on XPU, prefers "nixl" 
-      on CUDA, falls back to "torch_gloo")
+    - "torch_gloo": Use Gloo with CPU staging.
+    - "nixl": Use NIXL for direct reads (required for elastic EP).
+    - None: Prefer NIXL on supported devices, otherwise use Gloo.
     """
 
     initial_placement: str | None = None
@@ -258,13 +245,7 @@ class EPLBConfig:
     enable_migration_batching: bool = False
     """Schedule expert migrations in batches where each rank communicates with
     at most one peer. This reduces per-rank network contention at the cost of
-    additional sequential communication steps. This option only applies to
-    async EPLB and is disabled by default."""
-
-    @property
-    def migration_batching_enabled(self) -> bool:
-        """Whether contention-aware batching is active for this configuration."""
-        return self.use_async and self.enable_migration_batching
+    additional sequential communication steps."""
 
 
 @config
@@ -1303,6 +1284,8 @@ class ParallelConfig:
         if self.enable_elastic_ep:
             if not self.enable_eplb:
                 raise ValueError("Elastic EP is only supported with enable_eplb=True.")
+            if not self.eplb_config.rebalance:
+                raise ValueError("Elastic EP requires EPLB rebalancing.")
             if self.pipeline_parallel_size > 1:
                 raise ValueError(
                     "Elastic EP is not supported with pipeline parallelism "
@@ -1314,17 +1297,6 @@ class ParallelConfig:
                     "Elastic EP supports a single API server/core client path "
                     "or data_parallel_external_lb, but not hybrid load balancing."
                 )
-            # NIXL is only required by the CUDA async-EPLB path; other
-            # platforms route elastic EP to their own communicators.
-            if self.eplb_config.use_async and not current_platform.is_out_of_tree():
-                from vllm.distributed.nixl_utils import is_nixl_available
-
-                if not is_nixl_available():
-                    raise ValueError(
-                        "Elastic EP with async EPLB requires the NIXL "
-                        "package. Either install NIXL or set "
-                        "--eplb-config.use_async=false."
-                    )
 
         if self.data_parallel_size > 1 or self.data_parallel_size_local == 0:
             # Data parallel was specified in the engine args.

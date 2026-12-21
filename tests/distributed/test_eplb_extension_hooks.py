@@ -108,39 +108,30 @@ def test_platform_can_reject_eplb_even_on_cuda(monkeypatch):
         )
 
 
-def test_xpu_preserves_eplb_and_xccl_auto_selection():
+def test_xpu_uses_gloo_by_default():
     class XpuPlatform(Platform):
         _enum = PlatformEnum.XPU
 
     config = ParallelConfig()
     assert XpuPlatform.supports_eplb()
     XpuPlatform.check_and_update_eplb_config(config)
-    assert config.eplb_config.communicator == "torch_xccl"
+    assert config.eplb_config.communicator == "torch_gloo"
     assert config.eplb_config.policy == "default"
 
 
-@pytest.mark.parametrize(
-    "communicator, use_async",
-    [
-        ("torch_gloo", True),
-        ("torch_xccl", True),
-        ("nixl", True),
-        ("torch_nccl", False),
-        ("pynccl", False),
-    ],
-)
-def test_explicit_builtin_communicator_is_preserved(communicator, use_async):
-    config = ParallelConfig(
-        eplb_config=EPLBConfig(communicator=communicator, use_async=use_async)
-    )
+@pytest.mark.parametrize("communicator", ["torch_gloo", "nixl"])
+def test_explicit_builtin_communicator_is_preserved(communicator):
+    config = ParallelConfig(eplb_config=EPLBConfig(communicator=communicator))
     Platform.check_and_update_eplb_config(config)
     assert config.eplb_config.communicator == communicator
 
 
-@pytest.mark.parametrize("communicator", ["torch_nccl", "pynccl"])
-def test_async_nccl_restrictions_remain(communicator):
+@pytest.mark.parametrize(
+    "communicator", ["torch_nccl", "pynccl", "symm_mem", "torch_xccl"]
+)
+def test_removed_communicators_are_rejected(communicator):
     config = ParallelConfig(eplb_config=EPLBConfig(communicator=communicator))
-    with pytest.raises(ValueError, match="incompatible with async EPLB"):
+    with pytest.raises(ValueError, match="Unknown EPLB communicator"):
         Platform.check_and_update_eplb_config(config)
 
 
@@ -161,7 +152,7 @@ def test_llm_rejects_async_nccl_communicator(vllm_runner, monkeypatch, tmp_path)
         max_position_embeddings=32,
     ).save_pretrained(tmp_path)
     eplb_config = EPLBConfig(communicator="torch_nccl")
-    with pytest.raises(ValueError, match="incompatible with async EPLB"):
+    with pytest.raises(ValueError, match="Unknown EPLB communicator"):
         vllm_runner(
             str(tmp_path),
             max_model_len=32,
@@ -275,9 +266,20 @@ def model_state(cpu_group):
     return _make_model_state(cpu_group, torch.arange(4).reshape(1, 4))
 
 
-@pytest.mark.parametrize("use_async", [False, True])
-def test_policy_receives_extended_stats_without_losing_inputs(model_state, use_async):
-    """Custom inputs survive direct calls and async subprocess planning."""
+def test_scale_down_keeps_departing_slots_empty_until_group_switch(cpu_group):
+    old = torch.arange(4).repeat(2).reshape(1, 8)
+    model = _make_model_state(cpu_group, old)
+    model.eplb_stats = EplbStats(torch.tensor([[13, 3, 4, 3]]), 4, 1, 1, 1)
+
+    placement = run_rebalance_experts(model, _State(), old, None, cpu_group)
+
+    assert placement.shape == old.shape
+    assert placement[0, :4].sort().values.tolist() == [0, 1, 2, 3]
+    assert placement[0, 4:].tolist() == [-1] * 4
+
+
+def test_policy_receives_extended_stats_without_losing_inputs(model_state):
+    """Custom inputs survive subprocess planning."""
     worker_pid = os.getpid()
 
     @dataclass
@@ -286,7 +288,7 @@ def test_policy_receives_extended_stats_without_losing_inputs(model_state, use_a
 
     class Policy(DefaultEplbPolicy):
         def rebalance_experts(self, stats, old_global_expert_indices=None):
-            assert (os.getpid() != worker_pid) is use_async
+            assert os.getpid() != worker_pid
             assert isinstance(stats, Stats)
             assert stats.metadata == (3, 7)
             assert stats.global_expert_load_window.device.type == "cpu"
@@ -296,16 +298,15 @@ def test_policy_receives_extended_stats_without_losing_inputs(model_state, use_a
     loads = torch.tensor([[13, 3, 4, 3]])
     current = torch.tensor([[0, 1, 2, 3, 0, 1]])
     device = "cpu"
-    if use_async and (current_platform.is_cuda_alike() or current_platform.is_xpu()):
+    if current_platform.is_cuda_alike() or current_platform.is_xpu():
         device = current_platform.device_type
     published_stats = Stats(loads.to(device), 6, 1, 1, 2, metadata=(3, 7))
     state = _State(Policy())
-    if use_async:
-        model_state.eplb_stats = published_stats
-        with closing(EplbPolicyProcess(state.policy)) as state.policy_process:
-            result = run_rebalance_experts(model_state, state, current, None)
-    else:
-        result = state.policy.rebalance_experts(published_stats, current)
+    model_state.eplb_stats = published_stats
+    with closing(EplbPolicyProcess(state.policy)) as state.policy_process:
+        result = run_rebalance_experts(
+            model_state, state, current, None, get_eplb_group().cpu_group
+        )
     default_state = EplbState(ParallelConfig(), torch.device("cpu"))
     assert isinstance(default_state.policy, DefaultEplbPolicy)
     expected = default_state.policy.rebalance_experts(published_stats, current)
@@ -327,7 +328,6 @@ def test_async_commit_updates_maps_before_buffer_acknowledgement(
         communicator=model_state.communicator,
         ep_group=get_ep_group().device_group,
         stream=None,
-        is_profile=False,
     )
     result = AsyncEplbLayerResult(0, target[0], metadata, CpuGpuEvent())
     model_state.pending_result = result
@@ -350,7 +350,7 @@ def test_async_commit_updates_maps_before_buffer_acknowledgement(
         assert result.consumed_event._recorded.is_set()
 
 
-def test_sync_commit_updates_maps_before_device_work(model_state):
+def test_full_map_commit_updates_maps_before_device_work(model_state):
     target = torch.tensor([[1, 0, 3, 2]])
     model_state._commit_eplb_maps(target)
     assert model_state.committed_layers == [0]
@@ -400,7 +400,6 @@ def _run_coordinated_stop(rank, store, reason, entered_collective, reports):
             fail=rank == 1 and reason == "planner_error",
         )
         state = _State(policy)
-        state.is_async = True
         mapping = torch.arange(4).repeat(2).reshape(1, 8)
         model = _make_model_state(get_eplb_group().cpu_group, mapping)
         model.rebalanced = True
@@ -419,7 +418,7 @@ def _run_coordinated_stop(rank, store, reason, entered_collective, reports):
         def transfer():
             try:
                 _transfer_cycle(
-                    state, None, False, state.ft_reset_epoch, get_eplb_group().cpu_group
+                    state, None, state.ft_reset_epoch, get_eplb_group().cpu_group
                 )
             except Exception as error:
                 errors.append(error)
@@ -521,7 +520,6 @@ def test_async_policy_cancellation_is_coordinated_across_ranks(
 def test_shutdown_cancels_inflight_and_idle_rebalance(cpu_group, in_flight):
     """Stopping an in-process worker cancels further transfers and reaps the child."""
     state = _State()
-    state.is_async = True
     model = _make_model_state(cpu_group, torch.arange(4).reshape(1, 4))
     state.model_states["test"] = model
     process = EplbPolicyProcess(state.policy)
@@ -562,7 +560,6 @@ def test_ft_reset_skips_subsequent_model_planning_and_retired_group(
             return super().rebalance_experts(stats, old_global_expert_indices)
 
     state = _State(Policy())
-    state.is_async = True
     draft = _make_model_state(cpu_group, torch.arange(4).reshape(1, 4))
     target = _make_model_state(cpu_group, torch.arange(4).reshape(1, 4))
     draft.rebalanced = True
@@ -582,9 +579,7 @@ def test_ft_reset_skips_subsequent_model_planning_and_retired_group(
         monkeypatch.setattr(get_eplb_group(), "cpu_group", object())
 
     draft.communicator.execute = reset_mid_transfer
-    _transfer_cycle(
-        state, None, False, state.ft_reset_epoch, get_eplb_group().cpu_group
-    )
+    _transfer_cycle(state, None, state.ft_reset_epoch, get_eplb_group().cpu_group)
     assert calls == [8]
     assert draft.pending_result is None
     assert target.pending_result is None
@@ -617,7 +612,6 @@ def ft_async_eplb(cpu_group, request):
     if state.device_index is None:
         pytest.skip("async EPLB needs a CUDA or XPU device")
     state.parallel_config.enable_fault_tolerance = True
-    state.is_async = True
     model_state = _make_model_state(cpu_group, torch.arange(4).reshape(1, 4))
     state.model_states["test"] = model_state
     state.expert_load_window_size = len(model_state.expert_load_window)
@@ -722,7 +716,6 @@ def test_async_eplb_keeps_original_rearrangement_epoch(
         monkeypatch.setattr(torch, "Event", FailingDeviceEvent)
     state = _State(Policy())
     state.parallel_config.enable_fault_tolerance = True
-    state.is_async = True
     model = _make_model_state(cpu_group, torch.arange(4).reshape(1, 4))
     state.model_states["test"] = model
     state.expert_load_window_size = len(model.expert_load_window)

@@ -194,8 +194,6 @@ def _base_serve_args(
         "--enable-eplb",
         "--eplb-config.num_redundant_experts",
         "0",
-        "--eplb-config.use_async",
-        "true",
         "--eplb-config.step_interval",
         "300",
         "--eplb-config.window_size",

@@ -10,16 +10,14 @@ import torch
 
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed.eplb.eplb_communicator import create_eplb_communicator
-from vllm.distributed.eplb.rebalance_execute import rearrange_expert_weights_inplace
 from vllm.distributed.parallel_state import (
     ensure_model_parallel_initialized,
     get_eplb_group,
     get_tp_group,
 )
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, MoERunner
-from vllm.platforms import current_platform
 
-from .eplb_utils import distributed_run, set_env_vars_and_device
+from .eplb_utils import distributed_run, set_env_vars_and_device, transfer_layers
 
 
 @dataclass(slots=True)
@@ -218,14 +216,13 @@ def _test_eplb_fml(env, world_size: int, test_config: TestConfig):
             shuffled_indices[lidx] = torch.randperm(test_config.num_experts)
 
         expert_buffer = [torch.empty_like(w) for w in rank_expert_weights[0]]
-        default_backend = "torch_xccl" if current_platform.is_xpu() else "torch_nccl"
         communicator = create_eplb_communicator(
             group_coordinator=get_eplb_group(),
-            backend=default_backend,
+            backend="torch_gloo",
             expert_weights=rank_expert_weights,
             expert_buffer=expert_buffer,
         )
-        rearrange_expert_weights_inplace(
+        transfer_layers(
             indices,
             shuffled_indices,
             rank_expert_weights,

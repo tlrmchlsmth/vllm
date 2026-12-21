@@ -598,8 +598,7 @@ class ElasticEPScalingExecutor:
 
     def _perform_eplb_reshuffle(
         self,
-        rank_mapping: dict[int, int] | None = None,
-        async_op: bool = False,
+        new_ep_size: int | None = None,
     ) -> None:
         if get_ep_group().rank == 0:
             logger.info("[Elastic EP] Starting expert resharding...")
@@ -607,27 +606,13 @@ class ElasticEPScalingExecutor:
         eplb_state = self.worker.model_runner.eplb_state
         assert eplb_state is not None
 
-        is_async_enabled = eplb_state.is_async
-        run_async = async_op and is_async_enabled
-        eplb_state.is_async = run_async
-        eplb_state.rearrange(rank_mapping=rank_mapping, use_last_expert_load=True)
-        if not run_async:
-            # Wait for non-blocking expert resharding copies before continuing
-            # the Elastic EP reconfiguration.
-            torch.accelerator.synchronize()
-        # reset expert_rearrangement_step to ensure all ranks are synchronized
-        eplb_state.expert_rearrangement_step = 0
-        eplb_state.is_async = is_async_enabled
-        # Start the async worker thread if it doesn't exist yet (idempotent).
-        # This is needed for new workers after scale-up: they create EplbState
-        # in setup_eplb_from_mapping() but don't start the thread there because
-        # groups aren't ready yet.
         eplb_state.start_async_loop()
-        if get_ep_group().rank == 0:
-            logger.info(
-                "[Elastic EP] Expert resharding %s",
-                "scheduled" if run_async else "completed",
-            )
+        eplb_state.rearrange(new_ep_size=new_ep_size, use_last_expert_load=True)
+        if new_ep_size is not None:
+            # Departing ranks must stay available until all layers are installed.
+            eplb_state.drain_async(commit=True)
+            torch.accelerator.synchronize()
+        eplb_state.expert_rearrangement_step = 0
 
     def commit_scale_up(self, is_existing_worker: bool) -> None:
         if is_existing_worker:
@@ -642,7 +627,7 @@ class ElasticEPScalingExecutor:
         elif current_platform.is_rocm():
             # Reuse path skips warm_and_capture; warm the deferred groups here.
             self._warm_target_groups(get_dp_group(), get_ep_group())
-        self._perform_eplb_reshuffle(async_op=True)
+        self._perform_eplb_reshuffle()
         if is_existing_worker:
             self._start_group_cleanup(retired_groups)
 
@@ -665,13 +650,7 @@ class ElasticEPScalingExecutor:
             eplb_state.drain_async()
         parallel_config = self.worker.vllm_config.parallel_config
         tp_size = parallel_config.tensor_parallel_size
-        old_ep_size = parallel_config.data_parallel_size * tp_size
-        new_ep_size = new_dp_size * tp_size
-        rank_mapping = {
-            old_ep_rank: old_ep_rank if old_ep_rank < new_ep_size else -1
-            for old_ep_rank in range(old_ep_size)
-        }
-        self._perform_eplb_reshuffle(rank_mapping=rank_mapping)
+        self._perform_eplb_reshuffle(new_ep_size=new_dp_size * tp_size)
 
     def prepare_new_worker(self) -> None:
         dp_group = get_dp_group()

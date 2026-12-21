@@ -370,7 +370,7 @@ def test_external_lb_elastic_ep_scale_up(default_server_args) -> None:
         "3",
         "--enable-eplb",
         "--eplb-config",
-        '{"communicator":"pynccl","num_redundant_experts":0,"use_async":false}',
+        '{"communicator":"nixl","num_redundant_experts":0}',
     ]
     server_manager = ExternalLBServerManager(
         ELASTIC_EP_MODEL_NAME,

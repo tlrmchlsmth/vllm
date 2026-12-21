@@ -54,7 +54,6 @@ for BACK in "${BACKENDS[@]}"; do
     --data-parallel-size 2 \
     --enable-expert-parallel \
     --enable-eplb \
-    --eplb-config '{"use_async": false}' \
     --max-model-len 2048 \
     --all2all-backend "$BACK" \
     --port "$PORT" &

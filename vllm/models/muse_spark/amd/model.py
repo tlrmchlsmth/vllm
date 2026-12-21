@@ -316,14 +316,10 @@ class MuseSparkMoE(nn.Module):
         parallel_config = vllm_config.parallel_config
         eplb_config = parallel_config.eplb_config
         self.enable_eplb = parallel_config.enable_eplb
-        if self.enable_eplb and (
-            eplb_config.use_async or eplb_config.communicator == "nixl"
-        ):
+        if self.enable_eplb and eplb_config.rebalance:
             logger.warning_once(
-                "Async EPLB or the NIXL communicator leaves Muse Spark rearrangements "
-                "overlapping on MI300X, and serving is much slower than with EPLB "
-                "off. On ROCm set --eplb-config to "
-                '{"communicator":"pynccl","use_async":false}.'
+                "EPLB rearrangements can slow down Muse Spark on MI300X. "
+                "Consider disabling EPLB."
             )
         self.n_redundant_experts = eplb_config.num_redundant_experts
         self.n_physical_experts = self.n_logical_experts + self.n_redundant_experts

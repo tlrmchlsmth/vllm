@@ -2445,7 +2445,7 @@ def test_one_sided_all2all_default_skips_elastic_ep(monkeypatch, cpu_arch):
         config = _parallel_config(
             enable_expert_parallel=True,
             enable_eplb=True,
-            eplb_config={"use_async": False},
+            eplb_config={"communicator": "nixl"},
             enable_elastic_ep=True,
             data_parallel_size=8,
             data_parallel_size_local=8,

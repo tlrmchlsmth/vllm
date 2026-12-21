@@ -502,8 +502,6 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path, target):
     if target == "async_eplb":
         server_args += [
             "--enable-eplb",
-            "--eplb-config.use_async",
-            "true",
             "--eplb-config.step_interval",
             "16",
             "--eplb-config.window_size",

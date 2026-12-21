@@ -23,11 +23,7 @@ from vllm.distributed.eplb.eplb_state import (
     EplbState,
 )
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
-from vllm.distributed.eplb.policy import (
-    AbstractEplbPolicy,
-    EplbStats,
-    PhasedEplbStats,
-)
+from vllm.distributed.eplb.policy import PhasedEplbStats
 from vllm.distributed.eplb.rebalance_execute import (
     AsyncEplbLayerResult,
     TransferMetadata,
@@ -243,7 +239,6 @@ def _make_eplb_state() -> EplbState:
     parallel_config = MagicMock()
     parallel_config.enable_eplb = True
     parallel_config.eplb_config = MagicMock(
-        use_async=False,
         window_size=4,
         step_interval=8,
         num_redundant_experts=0,
@@ -291,19 +286,6 @@ _EPLB_TEST_MODEL_CONFIGS = (
 )
 
 
-class _TopologyEncodingPolicy(AbstractEplbPolicy):
-    calls: list[tuple[int, int]] = []
-
-    def rebalance_experts(
-        self,
-        stats: EplbStats,
-        old_global_expert_indices: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        self.calls.append((stats.num_replicas, stats.num_groups))
-        assert old_global_expert_indices is not None
-        return old_global_expert_indices
-
-
 class _EplbTestGroup:
     def __init__(self):
         self.device_group = self
@@ -323,8 +305,7 @@ class _EplbTestEvent:
         pass
 
 
-@pytest.mark.parametrize("use_async", [False, True])
-def test_rearrange_handles_heterogeneous_model_topologies(monkeypatch, use_async):
+def test_rearrange_handles_heterogeneous_model_topologies(monkeypatch):
     """Rearrangement keeps each model's physical expert and group counts."""
     monkeypatch.setattr(
         parallel_config_module.current_platform, "supports_eplb", lambda: True
@@ -337,7 +318,6 @@ def test_rearrange_handles_heterogeneous_model_topologies(monkeypatch, use_async
         eplb_config=EPLBConfig(
             window_size=4,
             step_interval=8,
-            use_async=use_async,
             communicator="torch_gloo",
         ),
     )
@@ -347,16 +327,10 @@ def test_rearrange_handles_heterogeneous_model_topologies(monkeypatch, use_async
     monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
     monkeypatch.setattr(eplb_state_module, "get_eplb_group", lambda: group)
     monkeypatch.setattr(eplb_state_module, "get_node_count", lambda: 1)
-    monkeypatch.setattr(eplb_state_module, "all_reduce", lambda tensor, group: None)
     monkeypatch.setattr(
         eplb_state_module,
         "create_eplb_communicator",
-        lambda *args, **kwargs: SimpleNamespace(owned_expert_buffer=None),
-    )
-    monkeypatch.setattr(
-        eplb_state_module,
-        "rearrange_expert_weights_inplace",
-        lambda *args, **kwargs: None,
+        lambda *args, **kwargs: object(),
     )
     monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
     model_configs = _EPLB_TEST_MODEL_CONFIGS
@@ -366,32 +340,27 @@ def test_rearrange_handles_heterogeneous_model_topologies(monkeypatch, use_async
     )
     for model, model_config in zip(models, model_configs):
         state.add_model(model, model_config)
-    _TopologyEncodingPolicy.calls.clear()
-    state.policy = _TopologyEncodingPolicy()
 
     state.rearrange()
 
     target_state = state.model_states[hash_config_cached(model_configs[0])]
     draft_state = state.model_states[hash_config_cached(model_configs[1])]
-    if use_async:
-        assert target_state.eplb_stats is not None
-        assert (
-            target_state.eplb_stats.num_replicas,
-            target_state.eplb_stats.num_groups,
-        ) == (6, 4)
-        assert draft_state.eplb_stats is not None
-        assert (
-            draft_state.eplb_stats.num_replicas,
-            draft_state.eplb_stats.num_groups,
-        ) == (8, 6)
-        assert target_state.rebalanced and draft_state.rebalanced
-    else:
-        assert _TopologyEncodingPolicy.calls == [(6, 4), (8, 6)]
+    assert target_state.eplb_stats is not None
+    assert (
+        target_state.eplb_stats.num_replicas,
+        target_state.eplb_stats.num_groups,
+    ) == (6, 4)
+    assert draft_state.eplb_stats is not None
+    assert (
+        draft_state.eplb_stats.num_replicas,
+        draft_state.eplb_stats.num_groups,
+    ) == (8, 6)
+    assert target_state.rebalanced and draft_state.rebalanced
 
 
 def test_allreduce_list_reduces_single_tensor_in_place(monkeypatch):
     state = _make_eplb_state()
-    ep_group = SimpleNamespace(device_group=object())
+    ep_group = SimpleNamespace(cpu_group=object())
     all_reduce = MagicMock()
     monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: ep_group)
     monkeypatch.setattr(eplb_state_module, "all_reduce", all_reduce)
@@ -400,7 +369,7 @@ def test_allreduce_list_reduces_single_tensor_in_place(monkeypatch):
     result = state._allreduce_list([tensor])
 
     assert result[0] is tensor
-    all_reduce.assert_called_once_with(tensor, group=ep_group.device_group)
+    all_reduce.assert_called_once_with(tensor, group=ep_group.cpu_group)
 
 
 def _allreduce_heterogeneous_loads_worker(rank: int, init_method: str) -> None:
@@ -413,7 +382,7 @@ def _allreduce_heterogeneous_loads_worker(rank: int, init_method: str) -> None:
     )
     try:
         state = EplbState.__new__(EplbState)
-        ep_group = SimpleNamespace(device_group=dist.group.WORLD)
+        ep_group = SimpleNamespace(cpu_group=dist.group.WORLD)
         draft_local_load = torch.tensor(
             [[1, 1, 1, 1] if rank == 0 else [0, 0, 0, 99]], dtype=torch.int32
         )
@@ -479,7 +448,6 @@ def test_async_rearrangement_interval_starts_after_last_layer_commit(dist_init):
     )
 
     state = EplbState(ParallelConfig(), device)
-    state.is_async = True
     state.expert_load_window_size = interval
     state.expert_rearrangement_step_interval = interval
     state.expert_rearrangement_step = interval - 1
@@ -544,7 +512,6 @@ def _overrun_warning_worker(rank: int, world_size: int, port: int):
     # Rank 0 has published layer 1; rank 1 is still transferring it.
     model_state.worker_progress = 3 - rank
     state = EplbState(ParallelConfig(), torch.device("cpu"))
-    state.is_async = True
     state.expert_rearrangement_step_interval = interval
     state.expert_rearrangement_step = interval - 1
     state.model_states = {"m": model_state}
@@ -596,91 +563,7 @@ def test_commit_eplb_maps_for_layer_does_not_sync_host():
         torch.cuda.set_sync_debug_mode(prev_mode)
 
 
-def test_rank_load_imbalance_is_per_layer():
-    """Hot spots on different ranks in different layers must not cancel out."""
-    # 2 layers, 4 experts, 2 ranks; rank 0 holds experts 0-1, rank 1 holds 2-3.
-    identity = torch.arange(4).repeat(2, 1)
-    loads = torch.tensor([[3, 3, 1, 1], [1, 1, 3, 3]])
-    # Layer-summed rank loads are 8 and 8; each layer alone is 6 vs 2.
-    assert eplb_state_module._rank_load_imbalance(loads, identity, 2) == 1.5
-    balanced = torch.tensor([[0, 2, 1, 3], [0, 2, 1, 3]])
-    assert eplb_state_module._rank_load_imbalance(loads, balanced, 2) == 1.0
-
-
-def test_rank_load_imbalance_weights_layers_by_load_and_splits_replicas():
-    # Layer 0 carries 10x the load of layer 1, so it dominates the metric:
-    # sum of per-layer max (30 + 2) / sum of per-layer mean (20 + 2).
-    identity = torch.arange(4).repeat(2, 1)
-    loads = torch.tensor([[15, 15, 5, 5], [1, 1, 1, 1]])
-    assert eplb_state_module._rank_load_imbalance(loads, identity, 2) == pytest.approx(
-        32 / 22
-    )
-    # Expert 0 replicated on both ranks: its load is split over the replicas.
-    replicated = torch.tensor([[0, 1, 0, 2, 3, 0]])
-    loads = torch.tensor([[12, 1, 1, 1]])
-    assert eplb_state_module._rank_load_imbalance(
-        loads, replicated, 2
-    ) == pytest.approx(9 / 7.5)
-    # No load at all counts as balanced.
-    assert eplb_state_module._rank_load_imbalance(torch.zeros(2, 4), identity, 2) == 1.0
-
-
-def test_rank_load_imbalance_matches_logged_balancedness():
-    """The gate metric is the inverse of the balancedness EPLB logs."""
-    gen = torch.Generator().manual_seed(0)
-    num_layers, num_experts, ep_size = 3, 16, 4
-    loads = torch.randint(0, 100, (num_layers, num_experts), generator=gen)
-    mapping = torch.stack(
-        [torch.randperm(num_experts, generator=gen) for _ in range(num_layers)]
-    )
-    per_rank = torch.gather(loads, 1, mapping).reshape(num_layers, ep_size, -1)
-    avg_tokens, max_tokens = eplb_state_module._compute_eplb_load_stats(
-        per_rank.sum(-1).float()
-    )
-    assert eplb_state_module._rank_load_imbalance(
-        loads, mapping, ep_size
-    ) == pytest.approx((max_tokens / avg_tokens).item())
-
-
-class _SwapMiddleExpertsPolicy(AbstractEplbPolicy):
-    """Moves experts 1 and 2 across the two ranks in every layer."""
-
-    def rebalance_experts(
-        self,
-        stats: EplbStats,
-        old_global_expert_indices: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        assert old_global_expert_indices is not None
-        return old_global_expert_indices[:, [0, 2, 1, 3]]
-
-
-class _SelfGatedSwapPolicy(_SwapMiddleExpertsPolicy):
-    gates_itself = True
-
-
-class _PhaseRecordingPolicy(AbstractEplbPolicy):
-    """Keeps the placement and records the stats it was planned from."""
-
-    needs_prefill_load = True
-    gates_itself = True
-
-    def __init__(self):
-        self.stats: list[EplbStats] = []
-
-    def rebalance_experts(
-        self,
-        stats: EplbStats,
-        old_global_expert_indices: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        self.stats.append(stats)
-        assert old_global_expert_indices is not None
-        return old_global_expert_indices
-
-
-def _two_layer_rocm_state(monkeypatch, policy: AbstractEplbPolicy):
-    """A synchronous EPLB state on ROCm over two ranks with one two-layer,
-    four-expert model; returns the state, its model state and the mocked
-    weight rearrangement."""
+def test_rearrange_hands_prefill_load_apart(monkeypatch):
     monkeypatch.setattr(
         parallel_config_module.current_platform, "supports_eplb", lambda: True
     )
@@ -690,7 +573,7 @@ def _two_layer_rocm_state(monkeypatch, policy: AbstractEplbPolicy):
         enable_expert_parallel=True,
         enable_eplb=True,
         eplb_config=EPLBConfig(
-            window_size=4, step_interval=8, use_async=False, communicator="torch_gloo"
+            window_size=4, step_interval=8, policy="lpt_2d", communicator="torch_gloo"
         ),
     )
     monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _EplbTestEvent)
@@ -699,18 +582,12 @@ def _two_layer_rocm_state(monkeypatch, policy: AbstractEplbPolicy):
     monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
     monkeypatch.setattr(eplb_state_module, "get_eplb_group", lambda: group)
     monkeypatch.setattr(eplb_state_module, "get_node_count", lambda: 1)
-    monkeypatch.setattr(eplb_state_module, "all_reduce", lambda tensor, group: None)
     monkeypatch.setattr(
         eplb_state_module,
         "create_eplb_communicator",
-        lambda *args, **kwargs: SimpleNamespace(owned_expert_buffer=None),
-    )
-    rearrange_weights = MagicMock()
-    monkeypatch.setattr(
-        eplb_state_module, "rearrange_expert_weights_inplace", rearrange_weights
+        lambda *args, **kwargs: object(),
     )
     monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
-    monkeypatch.setattr(eplb_state_module.current_platform, "is_rocm", lambda: True)
 
     model = _EplbTestModel(num_experts=4, num_redundant=0)
     model.num_moe_layers = 2
@@ -719,42 +596,7 @@ def _two_layer_rocm_state(monkeypatch, policy: AbstractEplbPolicy):
     ]
     model_config = _EplbTestModelConfig("target")
     state.add_model(model, model_config)
-    state.policy = policy
     model_state = state.model_states[hash_config_cached(model_config)]
-    return state, model_state, rearrange_weights
-
-
-@pytest.mark.parametrize(
-    ("policy_cls", "layer_loads", "expect_rearrange"),
-    [
-        # Each layer is 3:1 between the ranks, but the hot rank alternates, so
-        # the layer-summed rank loads are equal. The swap balances every layer.
-        (_SwapMiddleExpertsPolicy, [[3, 3, 1, 1], [1, 1, 3, 3]], True),
-        # Already balanced in every layer: the swap gains nothing.
-        (_SwapMiddleExpertsPolicy, [[3, 1, 3, 1], [1, 3, 1, 3]], False),
-        # A policy that gates itself decides alone.
-        (_SelfGatedSwapPolicy, [[3, 1, 3, 1], [1, 3, 1, 3]], True),
-    ],
-)
-def test_rocm_rearrange_gate_uses_per_layer_imbalance(
-    monkeypatch, policy_cls, layer_loads, expect_rearrange
-):
-    state, model_state, rearrange_weights = _two_layer_rocm_state(
-        monkeypatch, policy_cls()
-    )
-    model_state.expert_load_window[0] = torch.tensor(layer_loads)
-
-    state.rearrange()
-
-    assert rearrange_weights.called == expect_rearrange
-
-
-def test_rearrange_hands_prefill_load_apart(monkeypatch):
-    """The load of steps that scheduled prefill reaches the policy apart from
-    the total, through the window that `step` records; an unchanged placement
-    moves no weights."""
-    policy = _PhaseRecordingPolicy()
-    state, model_state, rearrange_weights = _two_layer_rocm_state(monkeypatch, policy)
     prefill_load = torch.tensor([[5, 0, 0, 1], [0, 2, 0, 0]], dtype=torch.int32)
     decode_load = torch.tensor([[0, 1, 3, 0], [1, 0, 0, 4]], dtype=torch.int32)
     # The window opens two steps before the rearrangement at step 8.
@@ -763,13 +605,12 @@ def test_rearrange_hands_prefill_load_apart(monkeypatch):
         state.set_step_kind(has_prefill)
         state.step()
 
-    (stats,) = policy.stats
+    stats = model_state.eplb_stats
     assert isinstance(stats, PhasedEplbStats)
     torch.testing.assert_close(
         stats.global_expert_load_window, (prefill_load + decode_load).long()
     )
     torch.testing.assert_close(stats.prefill_expert_load_window, prefill_load.long())
-    assert not rearrange_weights.called
 
 
 class _PlannedEplbTestModel(_EplbTestModel):
@@ -807,7 +648,6 @@ def _add_planned_model(
         eplb_config=EPLBConfig(
             window_size=4,
             step_interval=8,
-            use_async=False,
             communicator="torch_gloo",
             rebalance=rebalance,
             initial_placement=initial_placement,
@@ -821,7 +661,7 @@ def _add_planned_model(
 
     def create(*args, **kwargs):
         created.append(1)
-        return SimpleNamespace(owned_expert_buffer=None)
+        return object()
 
     monkeypatch.setattr(eplb_state_module, "create_eplb_communicator", create)
     monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
@@ -884,7 +724,6 @@ def test_static_placement_never_records_or_moves(monkeypatch):
     initial = torch.tensor([[3, 0, 1, 2, 3, 1], [0, 2, 0, 1, 3, 0]])
     state, model_state = _add_planned_model(monkeypatch, initial, rebalance=False)
     assert model_state.expert_buffer == []
-    assert not state.is_async
     # only rearrangement reads the load window: one step is kept
     assert model_state.expert_load_window.shape[0] == 1
     rearranged = []

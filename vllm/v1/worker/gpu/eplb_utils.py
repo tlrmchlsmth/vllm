@@ -160,7 +160,7 @@ class EPLBController:
         # its groups are not live yet, so _perform_eplb_reshuffle() starts this.
         if load_dummy_weights:
             return
-        if eplb_models_added and self.state is not None and self.state.is_async:
+        if eplb_models_added and self.state is not None:
             self.state.start_async_loop()
 
     def step(self, is_dummy: bool = False, is_profile: bool = False) -> None:

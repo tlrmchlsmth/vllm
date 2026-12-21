@@ -49,7 +49,6 @@ from vllm.distributed.device_communicators.all_reduce_utils import (
     gpu_p2p_access_check,
 )
 from vllm.distributed.eplb.eplb_communicator import create_eplb_communicator
-from vllm.distributed.eplb.rebalance_execute import rearrange_expert_weights_inplace
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -187,7 +186,7 @@ BACKEND_EP_DP_TP_SUPPORT: dict[str, tuple[bool, bool, bool, bool]] = {
 EPLB_SUPPORTED_QUANTS: list[str | None] = [None, "fp8"]
 
 # Which backends support EPLB.
-# deepep backends fail in get_expert_weights / rearrange_expert_weights_inplace.
+# deepep backends fail during expert weight extraction or transfer.
 # TODO(bnell): check this
 EPLB_SUPPORTED_BACKENDS: list[str] = ["allgather_reducescatter"]
 
@@ -1411,14 +1410,15 @@ def _test_body_eplb(
         expert_buffer=expert_buffer,
     )
 
-    # Rearrange expert weights across EP ranks
-    rearrange_expert_weights_inplace(
-        old_global_expert_indices=initial_indices.unsqueeze(0),
-        new_global_expert_indices=shuffled_indices.unsqueeze(0),
-        expert_weights=expert_weights,
-        expert_buffer=expert_buffer,
-        ep_group=cpu_group,
-        communicator=communicator,
+    from tests.distributed.eplb_utils import transfer_layers
+
+    transfer_layers(
+        initial_indices.unsqueeze(0),
+        shuffled_indices.unsqueeze(0),
+        expert_weights,
+        expert_buffer,
+        cpu_group,
+        communicator,
     )
 
     # Build logical_to_physical_map from shuffled_indices

@@ -42,7 +42,7 @@ vllm serve "$MODEL" \
 --enable-expert-parallel \
 --enable-eplb \
 --all2all-backend "$BACK" \
---eplb-config '{"window_size":20, "step_interval":100, "use_async":true}' \
+--eplb-config '{"window_size":20, "step_interval":100}' \
 --max-model-len 2048 \
 --port "$PORT" &
 SERVER_PID=$!
