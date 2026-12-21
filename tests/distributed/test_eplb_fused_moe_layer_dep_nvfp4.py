@@ -12,7 +12,6 @@ from tests.kernels.moe.utils import make_test_quant_config
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed.eplb.eplb_communicator import create_eplb_communicator
 from vllm.distributed.eplb.eplb_state import EplbLayerState
-from vllm.distributed.eplb.rebalance_execute import rearrange_expert_weights_inplace
 from vllm.distributed.parallel_state import (
     ensure_model_parallel_initialized,
     get_dp_group,
@@ -26,7 +25,7 @@ from vllm.model_executor.layers.quantization.modelopt import (
 )
 from vllm.platforms import current_platform
 
-from .eplb_utils import distributed_run, set_env_vars_and_device
+from .eplb_utils import distributed_run, set_env_vars_and_device, transfer_layers
 
 
 @dataclass(slots=True)
@@ -179,11 +178,11 @@ def _test_eplb_fml(env, world_size: int, test_config: TestConfig):
         expert_buffer = [torch.empty_like(w) for w in rank_expert_weights[0]]
         communicator = create_eplb_communicator(
             group_coordinator=get_eplb_group(),
-            backend="torch_nccl",
+            backend="torch_gloo",
             expert_weights=rank_expert_weights,
             expert_buffer=expert_buffer,
         )
-        rearrange_expert_weights_inplace(
+        transfer_layers(
             indices,
             shuffled_indices,
             rank_expert_weights,

@@ -34,7 +34,6 @@ def _normalize_parallel_config_for_hash(
     Keep `enable_eplb` since it can change the selected MoE experts class.
     """
     eplb_config = parallel_config.eplb_config
-    # Elastic EP + use_async=True requires NIXL; use_async=False is always valid.
     norm_eplb_config = EPLBConfig(
         num_redundant_experts=eplb_config.num_redundant_experts,
         draft_num_redundant_experts=(
@@ -42,7 +41,6 @@ def _normalize_parallel_config_for_hash(
             if parallel_config.enable_eplb
             else None
         ),
-        use_async=not parallel_config.enable_elastic_ep,
     )
     if eplb_config == norm_eplb_config:
         return parallel_config

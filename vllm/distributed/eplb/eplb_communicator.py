@@ -3,7 +3,6 @@
 """EPLB communicator implementations and factory."""
 
 import contextlib
-import itertools
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -19,15 +18,10 @@ from torch.distributed import (
 )
 
 import vllm.distributed.nixl_utils as nixl_utils
-from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
-from vllm.distributed.device_communicators.pynccl_wrapper import (
-    ncclDataTypeEnum,
-)
 from vllm.distributed.eplb.eplb_utils import device_stream
 from vllm.distributed.parallel_state import (
     GroupCoordinator,
     get_pp_group,
-    in_the_same_node_as,
     is_local_first_rank,
 )
 from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
@@ -35,7 +29,6 @@ from vllm.distributed.utils import is_weak_contiguous
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
-from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import PIN_MEMORY
 
 logger = init_logger(__name__)
@@ -80,7 +73,6 @@ class EplbCommunicator(ABC):
         self,
         old_indices: np.ndarray,
         layer_idx: int,
-        recv_rows: Sequence[dict[int, int]] | None = None,
     ) -> None:
         """Pre-set layer context before add_send/add_recv calls.
 
@@ -90,8 +82,6 @@ class EplbCommunicator(ABC):
         Args:
             old_indices: Global physical-to-logical map before the move.
             layer_idx: Index of the MoE layer being transferred.
-            recv_rows: Per EP rank, the `expert_buffer` row each expert
-                received by that rank lands in. Only push backends need it.
 
         """
 
@@ -102,22 +92,6 @@ class EplbCommunicator(ABC):
         ranks this reconfiguration removed. Default is a no-op.
         """
 
-    @property
-    def needs_recv_rows(self) -> bool:
-        """Whether set_transfer_context must be given every rank's recv rows."""
-        return False
-
-    @property
-    def owned_expert_buffer(self) -> list[torch.Tensor] | None:
-        """Backend-allocated receive buffer, or `None` to use the caller's."""
-        return None
-
-    @property
-    def needs_profile_buffer_reservation(self) -> bool:
-        """Whether the profile path must run a dummy collective operation to reserve
-        communication buffers."""
-        return True
-
     def set_stream(self, stream: torch.Stream | None) -> None:
         self._stream = stream
 
@@ -126,69 +100,8 @@ class EplbCommunicator(ABC):
             logger.info("Initialized EPLB communicator: %s.", self.__class__.__name__)
 
 
-class TorchDistNcclEplbCommunicator(EplbCommunicator):
-    """EPLB communicator backed by torch.distributed isend/irecv."""
-
-    def __init__(
-        self,
-        ep_group: ProcessGroup,
-        stream: torch.Stream | None = None,
-    ) -> None:
-        self._ep_group = ep_group
-        self._stream = stream
-        self._p2p_ops: list[P2POp] = []
-        self._log_initialized()
-
-    def add_send(
-        self,
-        tensors: list[torch.Tensor],
-        dst_rank: int,
-        expert_id: int,  # unused by this backend
-    ) -> None:
-        for tensor in tensors:
-            self._p2p_ops.append(
-                P2POp(
-                    torch.distributed.isend,
-                    tensor,
-                    group=self._ep_group,
-                    group_peer=dst_rank,
-                )
-            )
-
-    def add_recv(
-        self,
-        tensors: list[torch.Tensor],
-        src_rank: int,
-        expert_id: int,  # unused by this backend
-    ) -> None:
-        for tensor in tensors:
-            self._p2p_ops.append(
-                P2POp(
-                    torch.distributed.irecv,
-                    tensor,
-                    group=self._ep_group,
-                    group_peer=src_rank,
-                )
-            )
-
-    def execute(self) -> None:
-        if not self._p2p_ops:
-            return
-        try:
-            with device_stream(self._stream):
-                reqs = batch_isend_irecv(self._p2p_ops)
-                for req in reqs:
-                    req.wait()
-        finally:
-            self._p2p_ops.clear()
-
-
 class TorchDistGlooStagedEplbCommunicator(EplbCommunicator):
     """EPLB communicator using gloo P2P with CPU staging."""
-
-    @property
-    def needs_profile_buffer_reservation(self) -> bool:
-        return False
 
     def __init__(
         self,
@@ -274,64 +187,6 @@ class TorchDistGlooStagedEplbCommunicator(EplbCommunicator):
         with device_stream(self._stream):
             for dst_tensor, cpu_tensor in recv_staging:
                 dst_tensor.copy_(cpu_tensor, non_blocking=True)
-
-
-class TorchDistXCCLStagedEplbCommunicator(EplbCommunicator):
-    """EPLB communicator using XCCL device-to-device P2P on XPU."""
-
-    def __init__(
-        self,
-        ep_group: ProcessGroup,
-        stream: torch.Stream | None = None,
-    ) -> None:
-        self._ep_group = ep_group
-        self._stream = stream
-        self._ops: list[tuple[str, torch.Tensor, int]] = []
-        self._log_initialized()
-
-    def add_send(
-        self,
-        tensors: list[torch.Tensor],
-        dst_rank: int,
-        expert_id: int,  # unused by this backend
-    ) -> None:
-        for tensor in tensors:
-            self._ops.append(("send", tensor, dst_rank))
-
-    def add_recv(
-        self,
-        tensors: list[torch.Tensor],
-        src_rank: int,
-        expert_id: int,  # unused by this backend
-    ) -> None:
-        for tensor in tensors:
-            self._ops.append(("recv", tensor, src_rank))
-
-    def execute(self) -> None:
-        if not self._ops:
-            return
-
-        p2p_ops: list[P2POp] = []
-        try:
-            for op, tensor, peer_rank in self._ops:
-                send_or_recv = (
-                    torch.distributed.isend if op == "send" else torch.distributed.irecv
-                )
-                p2p_ops.append(
-                    P2POp(
-                        send_or_recv,
-                        tensor,
-                        peer_rank,
-                        self._ep_group,
-                    )
-                )
-        finally:
-            self._ops.clear()
-
-        with device_stream(self._stream):
-            reqs = batch_isend_irecv(p2p_ops)
-            for req in reqs:
-                req.wait()
 
 
 class NixlEplbCommunicator(EplbCommunicator):
@@ -446,10 +301,6 @@ class NixlEplbCommunicator(EplbCommunicator):
         self._init_step("agents", self._init_remote_agents)
         self._init_step("send meta", self._exchange_remote_send_meta)
 
-    @property
-    def needs_profile_buffer_reservation(self) -> bool:
-        return False
-
     @staticmethod
     def _init_step(name: str, fn: object, *args: object, **kwargs: object) -> None:
         try:
@@ -481,7 +332,6 @@ class NixlEplbCommunicator(EplbCommunicator):
         self,
         old_indices: np.ndarray,
         layer_idx: int,
-        recv_rows: Sequence[dict[int, int]] | None = None,
     ) -> None:
         assert not self._xfer_entries, (
             f"set_transfer_context() called with {len(self._xfer_entries)} "
@@ -753,256 +603,16 @@ class NixlEplbCommunicator(EplbCommunicator):
         # ones itself; NIXL drops the rest with the agent.
 
 
-class PyNcclEplbCommunicator(EplbCommunicator):
-    """EPLB communicator backed by PyNcclCommunicator using ncclSend/ncclRecv."""
-
-    def __init__(
-        self,
-        pynccl_comm: PyNcclCommunicator,
-        stream: torch.Stream | None = None,
-    ) -> None:
-        self._pynccl_comm = pynccl_comm
-        self._stream = stream
-        self._group_started = False
-        self._log_initialized()
-
-    def _ensure_group_started(self) -> None:
-        if not self._group_started:
-            self._pynccl_comm.group_start()
-            self._group_started = True
-
-    def add_send(
-        self,
-        tensors: list[torch.Tensor],
-        dst_rank: int,
-        expert_id: int,  # unused by this backend
-    ) -> None:
-        self._ensure_group_started()
-        for tensor in tensors:
-            self._pynccl_comm.send(tensor, dst_rank, stream=self._stream)
-
-    def add_recv(
-        self,
-        tensors: list[torch.Tensor],
-        src_rank: int,
-        expert_id: int,  # unused by this backend
-    ) -> None:
-        self._ensure_group_started()
-        for tensor in tensors:
-            self._pynccl_comm.recv(tensor, src_rank, stream=self._stream)
-
-    def execute(self) -> None:
-        if self._group_started:
-            self._pynccl_comm.group_end()
-            self._group_started = False
-
-
-class SymmMemEplbCommunicator(EplbCommunicator):
-    """Push expert rows into peers' receive buffers over symmetric memory.
-
-    Senders copy from their live weights into the receiver's `expert_buffer`
-    row, which every rank derives from the global placements; `execute` is
-    collective. CPU barriers only: GPU spin barriers can deadlock MegaMoE
-    cooperative launches.
-    """
-
-    def __init__(
-        self,
-        group_coordinator: GroupCoordinator,
-        layer: Sequence[torch.Tensor],
-    ) -> None:
-        import torch.distributed._symmetric_memory as symm_mem
-
-        from vllm.distributed.device_communicators.custom_all_reduce import (
-            _group_can_attempt_mnnvl,
-        )
-
-        ep_group = group_coordinator.device_group
-        cpu_group = group_coordinator.cpu_group
-        device = layer[0].device
-        if not current_platform.is_cuda():
-            raise ValueError("symm_mem EPLB requires CUDA")
-        if all(in_the_same_node_as(cpu_group, source_rank=0)):
-            physical_ids = [0] * cpu_group.size()
-            torch.distributed.all_gather_object(
-                physical_ids,
-                current_platform.visible_device_id_to_physical_device_id(device.index),
-                group=cpu_group,
-            )
-            in_nvlink_domain = current_platform.is_fully_connected(physical_ids)
-        else:
-            in_nvlink_domain = _group_can_attempt_mnnvl(cpu_group, device)
-        if not in_nvlink_domain:
-            raise ValueError(
-                "symm_mem EPLB requires all EP ranks in one NVLink domain "
-                "(MNNVL across nodes); use nixl or torch_gloo instead."
-            )
-
-        # One buffer and one rendezvous cover all of the layer's tensors.
-        offsets = [0, *itertools.accumulate(round_up(w.nbytes, 256) for w in layer)]
-
-        def as_layer(buffer: torch.Tensor) -> list[torch.Tensor]:
-            return [
-                buffer[o : o + w.nbytes].view(w.dtype).view(w.shape)
-                for o, w in zip(offsets, layer)
-            ]
-
-        buffer = symm_mem.empty(offsets[-1], dtype=torch.uint8, device=device)
-        # For MNNVL, rendezvous is what confirms all ranks share one NVLink domain.
-        self._handle = symm_mem.rendezvous(buffer, ep_group.group_name)
-        self._peer_buffers = [
-            as_layer(self._handle.get_buffer(rank, buffer.shape, torch.uint8))
-            for rank in range(ep_group.size())
-        ]
-        self._buffer = as_layer(buffer)
-
-        self._stream = None
-        self._group_coordinator = group_coordinator
-        self._recv_rows: Sequence[dict[int, int]] = []
-        self._sends: list[tuple[list[torch.Tensor], int, int]] = []
-        self._log_initialized()
-
-    @property
-    def needs_profile_buffer_reservation(self) -> bool:
-        return False
-
-    @property
-    def needs_recv_rows(self) -> bool:
-        return True
-
-    @property
-    def owned_expert_buffer(self) -> list[torch.Tensor]:
-        return self._buffer
-
-    def set_transfer_context(
-        self,
-        old_indices: np.ndarray,
-        layer_idx: int,
-        recv_rows: Sequence[dict[int, int]] | None = None,
-    ) -> None:
-        assert recv_rows is not None
-        self._recv_rows = recv_rows
-
-    def add_send(
-        self, tensors: list[torch.Tensor], dst_rank: int, expert_id: int
-    ) -> None:
-        row = self._recv_rows[dst_rank][expert_id]
-        self._sends.append((tensors, dst_rank, row))
-
-    def add_recv(
-        self, tensors: list[torch.Tensor], src_rank: int, expert_id: int
-    ) -> None:
-        # No-op: senders push into this rank's buffer in execute().
-        pass
-
-    def execute(self) -> None:
-        with device_stream(self._stream):
-            self._barrier()  # Every peer's buffer rows are free to overwrite.
-            for tensors, dst_rank, row in self._sends:
-                for src, peer in zip(tensors, self._peer_buffers[dst_rank]):
-                    peer[row].copy_(src, non_blocking=True)
-            self._barrier()  # Every push has landed in its receiver's buffer.
-        self._sends.clear()
-
-    def _barrier(self) -> None:
-        with gpu_sync_allowed():
-            torch.accelerator.current_stream().synchronize()
-        self._group_coordinator.cpu_all_reduce_(torch.zeros(1, dtype=torch.int32))
-
-
 def create_eplb_communicator(
     group_coordinator: GroupCoordinator,
     backend: str,
     expert_weights: Sequence[Sequence[torch.Tensor]],
-    expert_buffer: Sequence[torch.Tensor] | None,
+    expert_buffer: Sequence[torch.Tensor],
     prev_communicator: EplbCommunicator | None = None,
 ) -> EplbCommunicator:
-    """Create an EPLB communicator for the given backend.
-
-    Args:
-        group_coordinator: Process-group coordinator that provides the
-            device and CPU communication groups.
-        backend: Communicator backend name (`"torch_nccl"`,
-            `"torch_gloo"`, `"pynccl"`, `"nixl"`, or `"symm_mem"`).
-            Falls back to `"torch_nccl"` when *None*.
-            Stateless (elastic EP) groups support `"torch_nccl"`,
-            `"pynccl"`, and `"nixl"`; `"torch_nccl"` is silently
-            promoted to `"pynccl"`.  When tensors reside on CPU,
-            `"torch_gloo"` or
-            `"torch_nccl"` are used via the CPU process group.
-        expert_weights: Expert weight tensors for *all* MoE layers.
-            Shape `(num_layers)(num_tensors_per_layer)`.
-            NixlEplbCommunicator registers all layers with NIXL for
-            zero-copy RDMA reads.
-        expert_buffer: Pre-allocated receive buffer tensors (one per
-            weight tensor in a single layer). `symm_mem` ignores it and
-            uses its own `owned_expert_buffer`.
-        prev_communicator: Communicator being replaced, if any. The NIXL
-            backend reuses its agent and memory registrations.
-
-    """
-    first_layer = expert_weights[0] if expert_weights else []
-    tensor_device_type = first_layer[0].device.type if first_layer else "cpu"
-    torch_group = (
-        group_coordinator.cpu_group
-        if tensor_device_type == "cpu"
-        else group_coordinator.device_group
-    )
-
-    def _create_pynccl() -> EplbCommunicator:
-        if tensor_device_type == "cpu":
-            raise RuntimeError(
-                "EPLB communicator 'pynccl' supports only cuda-like devices "
-                f"(got {tensor_device_type})."
-            )
-        unsupported_dtypes = sorted(
-            {
-                tensor.dtype
-                for tensor in first_layer
-                if not ncclDataTypeEnum.supports_torch_dtype(tensor.dtype)
-            },
-            key=str,
-        )
-        if unsupported_dtypes:
-            raise RuntimeError(
-                "EPLB communicator 'pynccl' requested but expert weights contain "
-                "unsupported dtypes: "
-                f"({', '.join(str(dtype) for dtype in unsupported_dtypes)})."
-            )
-
-        device_comm = group_coordinator.device_communicator
-        pynccl_comm = (
-            getattr(device_comm, "pynccl_comm", None)
-            if device_comm is not None
-            else None
-        )
-        if pynccl_comm is None or pynccl_comm.disabled or not pynccl_comm.available:
-            raise RuntimeError("EPLB communicator 'pynccl' requested but unavailable.")
-        try:
-            return PyNcclEplbCommunicator(pynccl_comm=pynccl_comm)
-        except Exception as exc:
-            raise RuntimeError(
-                f"Failed to initialize PyNcclEplbCommunicator ({exc})."
-            ) from exc
-
-    is_stateless = isinstance(group_coordinator, StatelessGroupCoordinator)
-    if is_stateless and backend != "nixl":
-        if backend not in ("torch_nccl", "pynccl"):
-            raise ValueError(
-                f"Elastic EP requires 'torch_nccl', 'pynccl', or 'nixl' "
-                f"EPLB communicator (got '{backend}')."
-            )
-        if backend == "torch_nccl":
-            logger.warning(
-                "Stateless elastic EP requires PyNCCL backend. "
-                "Forcing EPLB communicator to 'pynccl'."
-            )
-            backend = "pynccl"
-        return _create_pynccl()
-
-    if backend == "symm_mem":
-        return SymmMemEplbCommunicator(group_coordinator, first_layer)
-    elif backend == "nixl":
+    """Create the expert weight transport for a model."""
+    if backend == "nixl":
+        tensor_device_type = expert_weights[0][0].device.type
         if not has_nixl():
             raise RuntimeError(
                 "EPLB communicator 'nixl' requested but NIXL is unavailable."
@@ -1012,7 +622,6 @@ def create_eplb_communicator(
                 "EPLB communicator 'nixl' supports only cuda-like devices "
                 f"(got {tensor_device_type})."
             )
-        assert expert_buffer is not None
         try:
             return NixlEplbCommunicator(
                 cpu_group=group_coordinator.cpu_group,
@@ -1028,14 +637,8 @@ def create_eplb_communicator(
             raise RuntimeError(
                 f"Failed to initialize NixlEplbCommunicator ({exc})."
             ) from exc
-    elif backend == "torch_gloo":
-        return TorchDistGlooStagedEplbCommunicator(
-            cpu_group=group_coordinator.cpu_group,
-        )
-    elif backend == "torch_xccl":
-        return TorchDistXCCLStagedEplbCommunicator(ep_group=torch_group)
-    elif backend == "torch_nccl":
-        return TorchDistNcclEplbCommunicator(ep_group=torch_group)
-    elif backend == "pynccl":
-        return _create_pynccl()
+    if backend == "torch_gloo":
+        if isinstance(group_coordinator, StatelessGroupCoordinator):
+            raise ValueError("Elastic EP requires the NIXL communicator.")
+        return TorchDistGlooStagedEplbCommunicator(group_coordinator.cpu_group)
     raise ValueError(f"Unknown EPLB communicator backend: {backend}")

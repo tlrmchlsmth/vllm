@@ -26,13 +26,11 @@ logger = init_logger(__name__)
 
 def start_async_worker(
     state: "EplbState",
-    is_profile: bool = False,
 ) -> threading.Thread:
     rank = get_eplb_group().device_group.rank()
     device_index = state.device_index
-    assert state.is_async
 
-    policy_process = EplbPolicyProcess(state.policy) if not is_profile else None
+    policy_process = EplbPolicyProcess(state.policy)
     state.policy_process = policy_process
 
     def thread_target() -> None:
@@ -43,21 +41,18 @@ def start_async_worker(
             transfer_run_periodically(
                 state=state,
                 stream=stream,
-                is_profile=is_profile,
             )
         except Exception as exc:
             state.async_worker_fatal_error = exc
             logger.exception("async loop error (Rank %d): %s", rank, str(exc))
         finally:
-            if policy_process is not None:
-                policy_process.close()
+            policy_process.close()
 
     thread = threading.Thread(target=thread_target, daemon=True)
     try:
         thread.start()
     except BaseException:
-        if policy_process is not None:
-            policy_process.close()
+        policy_process.close()
         state.policy_process = None
         raise
     return thread
@@ -68,6 +63,7 @@ def run_rebalance_experts(
     eplb_state: "EplbState",
     physical_to_logical_map_cpu: torch.Tensor,
     stream: torch.Stream,
+    cpu_group: ProcessGroup,
 ) -> torch.Tensor:
     assert model_state.eplb_stats is not None
     eplb_stats = model_state.eplb_stats
@@ -81,6 +77,13 @@ def run_rebalance_experts(
             eplb_stats.prefill_expert_load_window = (
                 eplb_stats.prefill_expert_load_window.cpu()
             )
+    torch.distributed.all_reduce(eplb_stats.global_expert_load_window, group=cpu_group)
+    if isinstance(eplb_stats, PhasedEplbStats):
+        torch.distributed.all_reduce(
+            eplb_stats.prefill_expert_load_window, group=cpu_group
+        )
+    model_state.last_expert_load = eplb_stats.global_expert_load_window
+
     # Compute new expert mappings for the model
     policy = eplb_state.policy_process or eplb_state.policy
     new_physical_to_logical_map = policy.rebalance_experts(
@@ -89,13 +92,19 @@ def run_rebalance_experts(
     )
     assert new_physical_to_logical_map.device == torch.device("cpu")
 
+    # During scale-down, departing ranks keep their slots until the final
+    # layer is installed. Mark those trailing slots as empty for transfer.
+    removed = physical_to_logical_map_cpu.size(1) - eplb_stats.num_replicas
+    if removed > 0:
+        return torch.nn.functional.pad(
+            new_physical_to_logical_map, (0, removed), value=-1
+        )
     return new_physical_to_logical_map
 
 
 def transfer_run_periodically(
     state: "EplbState",
     stream: torch.Stream,
-    is_profile: bool = False,
 ) -> None:
     rank = get_eplb_group().device_group.rank()
     while not state.async_worker_stop.is_set():
@@ -111,7 +120,7 @@ def transfer_run_periodically(
             # rearrange() records the group only under fault tolerance.
             if eplb_cpu_group is None:
                 eplb_cpu_group = get_eplb_group().cpu_group
-            _transfer_cycle(state, stream, is_profile, reset_epoch, eplb_cpu_group)
+            _transfer_cycle(state, stream, reset_epoch, eplb_cpu_group)
         except Exception as exc:
             if state.async_worker_stop.is_set():
                 return
@@ -134,7 +143,6 @@ def transfer_run_periodically(
 def _transfer_cycle(
     state: "EplbState",
     stream: torch.Stream,
-    is_profile: bool,
     reset_epoch: int,
     eplb_cpu_group: ProcessGroup,
 ) -> None:
@@ -142,7 +150,6 @@ def _transfer_cycle(
     eplb_group = get_eplb_group().device_group
     ep_rank = eplb_group.rank()
 
-    assert state.is_async
     for model_state in state.model_states.values():
         layer_idx = 0
         # Set the async worker's CUDA stream on the communicator
@@ -162,7 +169,11 @@ def _transfer_cycle(
                 physical_to_logical_map_cpu = model_state.physical_to_logical_map.cpu()
             try:
                 new_physical_to_logical_map = run_rebalance_experts(
-                    model_state, state, physical_to_logical_map_cpu, stream
+                    model_state,
+                    state,
+                    physical_to_logical_map_cpu,
+                    stream,
+                    eplb_cpu_group,
                 )
             except EplbPolicyProcessError as exc:
                 policy_error = exc
@@ -173,7 +184,7 @@ def _transfer_cycle(
             and new_physical_to_logical_map is not None
             and state.ft_reset_epoch == reset_epoch
             and not state.async_worker_stop.is_set()
-            and state.parallel_config.eplb_config.migration_batching_enabled
+            and state.parallel_config.eplb_config.enable_migration_batching
         ):
             assert physical_to_logical_map_cpu is not None
             profile_name = "eplb: schedule migration batches"
@@ -250,11 +261,10 @@ def _transfer_cycle(
                 expert_weights_buffer=model_state.expert_buffer,
                 communicator=communicator,
                 ep_group=eplb_group,
-                is_profile=is_profile,
                 stream=stream,
                 layer_idx=layer_idx,
                 enable_migration_batching=(
-                    state.parallel_config.eplb_config.migration_batching_enabled
+                    state.parallel_config.eplb_config.enable_migration_batching
                 ),
                 migration_batches=(
                     # This is only the current layer's schedule; it does not

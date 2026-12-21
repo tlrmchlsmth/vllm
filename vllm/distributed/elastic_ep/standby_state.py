@@ -108,7 +108,8 @@ def create_standby_groups(
                 standby_ep_ranks,
                 "eplb",
                 master_ip,
-                backend,
+                "gloo",
+                use_device_communicator=False,
                 coord_store=coord_store,
             )
 

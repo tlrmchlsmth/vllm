@@ -517,7 +517,11 @@ class GroupCoordinator:
 
         # VLLM_DISTRIBUTED_USE_SPLIT_GROUP gates the new ``split_group``
         # codepath. Default (False) preserves the legacy ``new_group`` path.
-        if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP:
+        # Gloo-only groups cannot split the parent's accelerator backend.
+        if (
+            envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP
+            and torch_distributed_backend != "gloo"
+        ):
             self_device_group, self_cpu_group = _create_subgroups_split_group(
                 group_ranks, group_name, torch_distributed_backend
             )
@@ -2500,19 +2504,17 @@ def initialize_model_parallel(
                         group_ranks,
                         "eplb",
                         parallel_config.data_parallel_master_ip,
-                        backend,
+                        "gloo",
+                        use_device_communicator=False,
                         coord_store=coord_store,
                     )
             else:
-                # Only the pynccl EPLB communicator uses the device communicator;
-                # building it unused allocates NCCL buffers on every rank.
-                eplb_comm = config.parallel_config.eplb_config.communicator
                 _EPLB = init_model_parallel_group(
                     group_ranks,
                     get_world_group().local_rank,
-                    backend,
+                    "gloo",
                     group_name="eplb",
-                    use_device_communicator=eplb_comm == "pynccl",
+                    use_device_communicator=False,
                 )
     # If no EP group needed, _EP remains None
     # If no EPLB group needed, _EPLB remains None

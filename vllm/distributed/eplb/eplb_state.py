@@ -47,7 +47,6 @@ from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 from vllm.distributed.utils import StatelessProcessGroup
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import MixtureOfExperts
-from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import PIN_MEMORY
 
@@ -60,7 +59,6 @@ from .rebalance_execute import (
     AsyncEplbLayerResult,
     copy_rows,
     move_from_buffer,
-    rearrange_expert_weights_inplace,
 )
 
 logger = init_logger(__name__)
@@ -72,52 +70,6 @@ def _compute_eplb_load_stats(
     avg_tokens = num_tokens_per_rank.mean(dim=1).sum()
     max_tokens = num_tokens_per_rank.max(dim=1).values.sum()
     return avg_tokens, max_tokens
-
-
-def _rank_load_imbalance(
-    logical_loads: torch.Tensor,
-    physical_to_logical_map: torch.Tensor,
-    ep_size: int,
-) -> float:
-    """Per-layer rank load imbalance of a placement: the sum over layers of the
-    busiest rank's load divided by the sum over layers of the mean rank load.
-
-    Each MoE layer waits for its busiest rank, so the sum of per-layer maxima
-    tracks MoE time. Summing the load over layers before taking the max would
-    let hot spots on different ranks in different layers cancel out.
-
-    Args:
-        logical_loads: Load per logical expert, [num_layers, num_logical].
-        physical_to_logical_map: [num_layers, num_physical], all entries valid.
-        ep_size: Number of EP ranks; the physical slots split evenly over them.
-
-    """
-    loads = logical_loads.float()
-    mapping = physical_to_logical_map.to(device=loads.device, dtype=torch.long)
-    replica_counts = torch.zeros_like(loads)
-    replica_counts.scatter_add_(
-        dim=1, index=mapping, src=torch.ones_like(mapping, dtype=loads.dtype)
-    )
-    loads_per_replica = torch.gather(
-        loads / replica_counts.clamp_min(1), dim=1, index=mapping
-    )
-    loads_per_rank = loads_per_replica.reshape(loads.shape[0], ep_size, -1).sum(-1)
-    mean_load = loads_per_rank.mean(dim=1).sum()
-    if mean_load == 0:
-        return 1.0
-
-    return (loads_per_rank.max(dim=1).values.sum() / mean_load).item()
-
-
-def _planning_stats(
-    window: torch.Tensor,
-    topology: tuple[int, int, int, int],
-    prefill: torch.Tensor | None,
-) -> EplbStats:
-    """Planning input; `topology` is (replicas, groups, nodes, GPUs)."""
-    if prefill is None:
-        return EplbStats(window, *topology)
-    return PhasedEplbStats(window, *topology, prefill)
 
 
 def _initial_physical_to_logical_map(model: MixtureOfExperts) -> torch.Tensor | None:
@@ -245,10 +197,8 @@ class EplbModelState:
     """
     rebalanced: bool
     """
-    This flag is only used when running Async EPLB. It is set to True by the main thread
-    after the new expert maps have been computed. This indicates that the async worker
-    should start transferring weights. move_to_workspace sets this flag to False when
-    all weights have been transferred and the new map has been successfully committed.
+    Set when the main thread requests a new placement and cleared when the
+    last layer has been committed.
 
     rebalanced relies on the GIL to synchronize access between the main thread and
     the async worker.
@@ -298,11 +248,7 @@ class EplbModelState:
         new_physical_to_logical_map: torch.Tensor,
         layer: int,
     ) -> None:
-        """Per-layer version of _commit_eplb_maps used by the sync portion of
-        async EPLB. Copies all of the new_* maps into this model state. After
-        this function completes, the new mappings will become the current
-        mappings and will be visible to the model.
-        """
+        """Install one layer's placement after its weights arrive."""
         # Commit physical_to_logical_map
         src = new_physical_to_logical_map
         dst = self.physical_to_logical_map[layer]
@@ -429,7 +375,7 @@ class EplbState:
         """
         Steps after last rearrangement.
         Will trigger a rearrangement if it exceeds the threshold.
-        In async mode, it is reset again when the last layer is committed.
+        It is reset again when the last layer is committed.
 
         NOTE: Keep in mind that all EP ranks need to have the same
         `expert_rearrangement_step` value to ensure synchronization.
@@ -462,10 +408,6 @@ class EplbState:
         ] = deque()
         """Balancedness stats whose copies to the host are in flight, oldest
         first."""
-        self.is_async: bool = False
-        """
-        The flag indicates whether the EPLB is running in async mode.
-        """
         self.rearrange_event: CpuGpuEvent = CpuGpuEvent()
         """
         Event to signal when a new rearrangement is needed for the async thread.
@@ -528,7 +470,7 @@ class EplbState:
     def create_model_communicator(
         self,
         model: MixtureOfExperts,
-        expert_buffer: list[torch.Tensor] | None,
+        expert_buffer: list[torch.Tensor],
         group_coordinator: GroupCoordinator,
         prev_communicator: EplbCommunicator | None = None,
     ) -> EplbCommunicator:
@@ -551,7 +493,6 @@ class EplbState:
         """Create the policy shared by every model in this EPLB state.
 
         Async planning runs a serialized copy in a persistent CPU subprocess.
-        Synchronous planning and profiling use this instance on the main thread.
         """
         policy = self.parallel_config.eplb_config.policy
         return EPLB_POLICIES["default" if policy is None else policy]()
@@ -564,7 +505,6 @@ class EplbState:
     ):
         """Build the initial EPLB state."""
         eplb_config = self.parallel_config.eplb_config
-        self.is_async = eplb_config.use_async and eplb_config.rebalance
         initial_map = _initial_physical_to_logical_map(model)
         if initial_map is None and eplb_config.initial_placement is not None:
             raise ValueError(
@@ -707,29 +647,19 @@ class EplbState:
         self._propagate_shared_tensors(model, num_unpadded_tokens_tensors)
 
         communicator: EplbCommunicator | None = None
-        expert_buffer: list[torch.Tensor] | None = []
+        expert_buffer: list[torch.Tensor] = []
         if eplb_config.rebalance:
-            backend = eplb_config.communicator
-            assert backend is not None, (
-                "EPLB communicator backend must be set by ParallelConfig"
-            )
-            expert_buffer = (
-                None
-                if backend == "symm_mem"
-                else [torch.empty_like(w) for w in model.expert_weights[0]]
-            )
+            expert_buffer = [torch.empty_like(w) for w in model.expert_weights[0]]
             communicator = self.create_model_communicator(
                 group_coordinator=get_eplb_group(),
                 model=model,
                 expert_buffer=expert_buffer,
             )
-            expert_buffer = communicator.owned_expert_buffer or expert_buffer
             # Compile the copy-back kernels now rather than mid-serving.
             copy_rows(model.expert_weights[0], [0], model.expert_weights[0], [0])
         else:
             # A static placement: nothing is recorded and nothing moves.
             self._update_layer_should_record()
-        assert expert_buffer is not None
 
         model_state = self.model_state_cls(
             physical_to_logical_map=physical_to_logical_map,
@@ -742,7 +672,7 @@ class EplbState:
             last_expert_load=torch.ones(
                 (model.num_moe_layers, model.num_logical_experts),
                 dtype=torch.int64,
-                device=self.device,
+                device="cpu",
             ),
             model_name=model_name or model_config.model,
             model=model,
@@ -804,10 +734,7 @@ class EplbState:
             is_dummy (bool): If `True`, this is a dummy step and the load
                 metrics recorded in this forward pass will not count.
                 Defaults to `False`.
-            is_profile (bool): If `True`, perform a dummy rearrangement
-                with maximum communication cost. This is used in
-                `profile_run` to reserve enough memory
-                for the communication buffer.
+            is_profile: Skip rebalancing during memory profiling.
             log_stats (bool): If `True`, log the expert load metrics.
 
         # Stats
@@ -825,8 +752,6 @@ class EplbState:
 
         rebalance = self.parallel_config.eplb_config.rebalance
         if is_profile:
-            if rebalance:
-                self.rearrange(is_profile=True)
             return
 
         if log_stats:
@@ -837,61 +762,40 @@ class EplbState:
             % self.parallel_config.eplb_config.log_balancedness_interval
             == 0
         ):
-            # Sync the expert load pass for each model (main and drafter).
-            # expert_load_pass: (num_moe_layers, num_physical_experts)
-            expert_load_pass_list = self._sync_load_pass()
-            ep_group = get_ep_group().device_group
-            if ep_group.rank() == 0:
-                in_progress = self._async_rearrangement_in_progress()
-                steps_left = (
-                    self.expert_rearrangement_step_interval
-                    - self.expert_rearrangement_step
+            in_progress = self._async_rearrangement_in_progress()
+            steps_left = (
+                self.expert_rearrangement_step_interval - self.expert_rearrangement_step
+            )
+            stats: list[tuple[str, str, torch.Tensor]] = []
+            for eplb_model_state in self.model_states.values():
+                loads = eplb_model_state.expert_load_pass
+                tokens = loads.reshape(loads.shape[0], ep_group.size(), -1).sum(-1)
+                if in_progress:
+                    rearrangement_status = (
+                        "async rearrangement in progress: "
+                        f"{eplb_model_state.num_committed_layers}/"
+                        f"{eplb_model_state.model.num_moe_layers} "
+                        "layers committed"
+                    )
+                elif not rebalance:
+                    rearrangement_status = "static placement"
+                else:
+                    rearrangement_status = (
+                        f"steps until the next rearrangement: {steps_left}"
+                    )
+                # A blocking read here would wait for the queued forward.
+                stats.append(
+                    (
+                        eplb_model_state.model_name,
+                        rearrangement_status,
+                        tokens.to("cpu", non_blocking=True),
+                    )
                 )
-                stats: list[tuple[str, str, torch.Tensor]] = []
-                for expert_load_pass, eplb_model_state in zip(
-                    expert_load_pass_list, self.model_states.values()
-                ):
-                    # num_tokens_per_rank: (num_moe_layers, num_ranks)
-                    num_tokens_per_rank = (
-                        expert_load_pass.reshape(
-                            expert_load_pass.shape[0], ep_group.size(), -1
-                        )
-                        .sum(dim=-1)
-                        .float()
-                    )
-                    # Compute balancedness ratio:
-                    # for each layer:
-                    #   (mean load across ranks) / (max load across ranks)
-                    avg_tokens_tensor, max_tokens_tensor = _compute_eplb_load_stats(
-                        num_tokens_per_rank
-                    )
-                    if in_progress:
-                        rearrangement_status = (
-                            "async rearrangement in progress: "
-                            f"{eplb_model_state.num_committed_layers}/"
-                            f"{eplb_model_state.model.num_moe_layers} "
-                            "layers committed"
-                        )
-                    elif not rebalance:
-                        rearrangement_status = "static placement"
-                    else:
-                        rearrangement_status = (
-                            f"steps until the next rearrangement: {steps_left}"
-                        )
-                    # A blocking read here would wait for the queued forward.
-                    tokens = torch.stack([avg_tokens_tensor, max_tokens_tensor])
-                    stats.append(
-                        (
-                            eplb_model_state.model_name,
-                            rearrangement_status,
-                            tokens.to("cpu", non_blocking=True),
-                        )
-                    )
-                copied = torch.Event()
-                copied.record()
-                self._pending_balancedness.append(
-                    (self.expert_rearrangement_step, copied, stats)
-                )
+            copied = torch.Event()
+            copied.record()
+            self._pending_balancedness.append(
+                (self.expert_rearrangement_step, copied, stats)
+            )
 
         # Update the expert load sliding window
         if not is_dummy:
@@ -917,7 +821,7 @@ class EplbState:
         # performing collective communication.
         self.expert_rearrangement_step += 1
 
-        if self.is_async:
+        if rebalance:
             # Run _move_to_workspace if all ranks have finished transferring the
             # new weights to the intermediate buffer
             for eplb_model_state in self.model_states.values():
@@ -955,9 +859,7 @@ class EplbState:
         self._update_layer_should_record(log_stats=log_stats)
 
     def _async_rearrangement_in_progress(self) -> bool:
-        return self.is_async and any(
-            model_state.rebalanced for model_state in self.model_states.values()
-        )
+        return any(model_state.rebalanced for model_state in self.model_states.values())
 
     def _warn_async_rearrangement_in_progress(self) -> None:
         """Warn with the EP ranks whose async worker is furthest behind.
@@ -993,11 +895,19 @@ class EplbState:
         pending = self._pending_balancedness
         while pending:
             step, copied, stats = pending[0]
-            if not copied.query():
+            # Ranks must agree which snapshots are ready before reducing them.
+            pending_copy = torch.tensor([int(not copied.query())], device="cpu")
+            group = get_ep_group()
+            group.cpu_all_reduce_(pending_copy)
+            if pending_copy.item():
                 break
             pending.popleft()
-            for model_name, rearrangement_status, tokens in stats:
-                avg_tokens, max_tokens = tokens.tolist()
+            loads = self._allreduce_list([tokens for _, _, tokens in stats])
+            if group.rank_in_group != 0:
+                continue
+            for (model_name, rearrangement_status, _), tokens in zip(stats, loads):
+                avg, peak = _compute_eplb_load_stats(tokens.float())
+                avg_tokens, max_tokens = avg.item(), peak.item()
                 balancedness = avg_tokens / max_tokens if max_tokens > 0 else 0.0
                 logger.info(
                     "EPLB step: %d for model %s: avg_tokens=%.2f, "
@@ -1079,101 +989,19 @@ class EplbState:
 
     def rearrange(
         self,
-        is_profile: bool = False,
-        rank_mapping: dict[int, int] | None = None,
+        new_ep_size: int | None = None,
         use_last_expert_load: bool = False,
-    ) -> torch.Tensor | None:
-        """Rearrange the experts according to the current load.
-
-        Args:
-            is_profile (bool): If `True`, perform a dummy rearrangement.
-                This is used in `profile_run` to reserve enough memory,
-                no memory movement will be performed. Default is False.
-            rank_mapping (dict[int, int] | None): The rank mapping
-                when scaling is done in EEP.
-            use_last_expert_load: Use the last reshuffle's logical-expert totals.
-
-        """
-        ep_group = get_ep_group().device_group
-        ep_rank = ep_group.rank()
-
-        start_event = None
-        end_event = None
-        is_main_rank = ep_rank == 0
-        if is_main_rank:
-            if not self.is_async or is_profile:
-                start_event = torch.Event(enable_timing=True)
-                end_event = torch.Event(enable_timing=True)
-                start_event.record()
-            logger.info(
-                "Rearranging experts %s %s...",
-                "(async mode)" if self.is_async else "sync mode",
-                "(profile)" if is_profile else "",
-            )
-
-        # Map the physical expert load to global logical experts
-        global_expert_load_windows = []
-        phased = self.policy.needs_prefill_load and not use_last_expert_load
-        prefill_expert_load_windows = []
-        for eplb_model_state in self.model_states.values():
-            if use_last_expert_load:
-                # Distribute rank 0's saved counts through the existing all-reduce.
-                saved_load = eplb_model_state.last_expert_load
-                global_expert_load_windows.append(
-                    saved_load.clone() if is_main_rank else torch.zeros_like(saved_load)
-                )
-                continue
-            expert_load_window = eplb_model_state.expert_load_window
-            physical_to_logical = eplb_model_state.physical_to_logical_map
-            invalid_idx = eplb_model_state.model.num_logical_experts
-            logical_expert_load_window = torch.zeros(
-                self.expert_load_window_size,
-                eplb_model_state.model.num_moe_layers,
-                invalid_idx + 1,
-                dtype=eplb_model_state.expert_load_window.dtype,
-                device=eplb_model_state.expert_load_window.device,
-            )
-            logical_expert_load_window.scatter_add_(
-                dim=-1,
-                index=physical_to_logical.masked_fill(
-                    physical_to_logical < 0, invalid_idx
-                )
-                .unsqueeze(0)
-                .expand_as(expert_load_window)
-                .long(),
-                src=expert_load_window,
-            )
-
-            global_expert_load_window = logical_expert_load_window[..., :-1].sum(dim=0)
-            global_expert_load_windows.append(global_expert_load_window)
-            if phased:
-                with gpu_sync_allowed():
-                    has_prefill = self.expert_load_window_has_prefill.to(
-                        self.device, logical_expert_load_window.dtype
-                    ).view(-1, 1, 1)
-                prefill_expert_load_windows.append(
-                    (logical_expert_load_window[..., :-1] * has_prefill).sum(dim=0)
-                )
-        # Perform all-reduce to get the expert load across all ranks for each model
-        global_expert_load_windows = self._allreduce_list(global_expert_load_windows)
-        if phased:
-            prefill_expert_load_windows = self._allreduce_list(
-                prefill_expert_load_windows
-            )
-
-        # TODO(bowen): Treat differently for prefill and decode nodes
-        if rank_mapping is not None and len(rank_mapping) == ep_group.size():
-            # NOTE(yongji): scale down, we need to rebalance the experts on
-            # remaining GPUs, transfer the experts while we haven't shutdown
-            # the GPUs to be released.
-            coordinator = get_ep_group()
-            assert isinstance(coordinator, StatelessGroupCoordinator)
-            tcp_store_group = coordinator.tcp_store_group
-            num_nodes = _node_count_with_rank_mapping(tcp_store_group, rank_mapping)
-            num_gpus = sum(new_rank != -1 for new_rank in rank_mapping.values())
-        else:
-            num_nodes = get_node_count()
+    ) -> None:
+        """Schedule a placement, optionally for the ranks surviving scale-down."""
+        group = get_ep_group()
+        ep_group = group.device_group
+        if new_ep_size is None:
             num_gpus = ep_group.size()
+            num_nodes = get_node_count()
+        else:
+            assert isinstance(group, StatelessGroupCoordinator)
+            num_gpus = new_ep_size
+            num_nodes = _remaining_node_count(group.tcp_store_group, new_ep_size)
 
         if num_gpus % num_nodes != 0:
             num_nodes = 1
@@ -1183,115 +1011,24 @@ class EplbState:
                 f"{num_gpus=}, {num_nodes=}"
             )
 
-        # Get new expert mappings
-        for i, (eplb_model_state, global_expert_load_window) in enumerate(
-            zip(self.model_states.values(), global_expert_load_windows)
-        ):
-            model = eplb_model_state.model
-            num_replicas = model.num_physical_experts
-            num_groups = model.num_expert_groups
-            if rank_mapping is not None and len(rank_mapping) == ep_group.size():
-                num_replicas = num_replicas // ep_group.size() * num_gpus
-
-            topology = (num_replicas, num_groups, num_nodes, num_gpus)
-            if not is_profile:
-                eplb_model_state.last_expert_load = global_expert_load_window
-            if not self.is_async or is_profile:
-                # Get new expert mappings for the model. The policy runs on the
-                # host, so the load window and current map have to come back.
-                with gpu_sync_allowed():
-                    load_window_cpu = global_expert_load_window.cpu()
-                    prefill_cpu = (
-                        prefill_expert_load_windows[i].cpu() if phased else None
-                    )
-                    old_physical_to_logical_map = (
-                        eplb_model_state.physical_to_logical_map.cpu()
-                    )
-                new_physical_to_logical_map = self.policy.rebalance_experts(
-                    _planning_stats(load_window_cpu, topology, prefill_cpu),
-                    old_physical_to_logical_map,
+        for state in self.model_states.values():
+            model = state.model
+            num_replicas = model.num_physical_experts // ep_group.size() * num_gpus
+            topology = (num_replicas, model.num_expert_groups, num_nodes, num_gpus)
+            if use_last_expert_load:
+                # Only rank zero contributes the previous global totals.
+                saved = state.last_expert_load
+                loads = (
+                    saved.clone() if ep_group.rank() == 0 else torch.zeros_like(saved)
                 )
-
-                skip_rearrange = not is_profile and torch.equal(
-                    new_physical_to_logical_map, old_physical_to_logical_map
-                )
-                if (
-                    not skip_rearrange
-                    and not self.policy.gates_itself
-                    and current_platform.is_rocm()
-                    and not is_profile
-                    and rank_mapping is None
-                    and bool((old_physical_to_logical_map >= 0).all())
-                ):
-                    current_imbalance = _rank_load_imbalance(
-                        load_window_cpu, old_physical_to_logical_map, ep_group.size()
-                    )
-                    proposed_imbalance = _rank_load_imbalance(
-                        load_window_cpu, new_physical_to_logical_map, ep_group.size()
-                    )
-                    relative_improvement = (
-                        current_imbalance - proposed_imbalance
-                    ) / current_imbalance
-                    skip_rearrange = relative_improvement < 0.05
-                    if skip_rearrange and is_main_rank:
-                        logger.info(
-                            "[EPLB] Skip rearrange: imbalance %.4f -> "
-                            "%.4f (no material gain)",
-                            current_imbalance,
-                            proposed_imbalance,
-                        )
-
-                if not skip_rearrange:
-                    # Update expert weights
-                    assert eplb_model_state.communicator is not None
-                    rearrange_expert_weights_inplace(
-                        eplb_model_state.physical_to_logical_map,
-                        new_physical_to_logical_map,
-                        eplb_model_state.model.expert_weights,
-                        eplb_model_state.expert_buffer,
-                        ep_group,
-                        eplb_model_state.communicator,
-                        is_profile,
-                        rank_mapping,
-                    )
-
-                    if not is_profile:
-                        eplb_model_state._commit_eplb_maps(
-                            new_physical_to_logical_map=new_physical_to_logical_map,
-                        )
-
-                if is_main_rank:
-                    assert start_event is not None
-                    assert end_event is not None
-                    end_event.record()
-                    end_event.synchronize()
-                    gpu_elapsed = start_event.elapsed_time(end_event) / 1000.0
-                    new_map = new_physical_to_logical_map
-                    old_map = old_physical_to_logical_map
-                    changed = 0
-                    if not (skip_rearrange or is_profile) and (
-                        new_map.shape == old_map.shape
-                    ):
-                        changed = int((new_map != old_map).sum())
-                    logger.info(
-                        "Rearranged experts %s in %.2f s (%d slots changed).",
-                        " (profile) " if is_profile else " ",
-                        gpu_elapsed,
-                        changed,
-                    )
+                state.eplb_stats = EplbStats(loads, *topology)
             else:
-                # Snapshot the windows on the main thread so that the async
-                # worker can read them safely while the main thread runs.
-                eplb_model_state.eplb_stats = _planning_stats(
-                    global_expert_load_window.clone(),
-                    topology,
-                    prefill_expert_load_windows[i].clone() if phased else None,
-                )
-                eplb_model_state.num_committed_layers = 0
-                eplb_model_state.worker_progress = -1
-                eplb_model_state.rebalanced = True
-        # Signal async thread to start transferring layers
-        if self.is_async and (not is_profile) and self.async_worker_fatal_error is None:
+                state.eplb_stats = self._snapshot_load(state, topology)
+            state.num_committed_layers = 0
+            state.worker_progress = -1
+            state.rebalanced = True
+
+        if self.async_worker_fatal_error is None:
             # Preserve the rearrangement epoch and group until the worker has
             # read them. A second record must leave the pending signal intact.
             self.rearrange_event.ensure_unrecorded()
@@ -1299,21 +1036,43 @@ class EplbState:
             if self.parallel_config.enable_fault_tolerance:
                 self.rearrange_cpu_group = get_eplb_group().cpu_group
             self.rearrange_event.record()
-        return None
 
-    def start_async_loop(
-        self,
-        rank_mapping: dict[int, int] | None = None,
-        is_profile: bool = False,
-    ):
-        if not self.is_async:
-            return
-        if self.async_worker is None:
+    def _snapshot_load(
+        self, state: EplbModelState, topology: tuple[int, int, int, int]
+    ) -> EplbStats:
+        expert_load_window = state.expert_load_window
+        physical_to_logical = state.physical_to_logical_map
+        invalid_idx = state.model.num_logical_experts
+        logical_expert_load_window = torch.zeros(
+            self.expert_load_window_size,
+            state.model.num_moe_layers,
+            invalid_idx + 1,
+            dtype=state.expert_load_window.dtype,
+            device=state.expert_load_window.device,
+        )
+        logical_expert_load_window.scatter_add_(
+            dim=-1,
+            index=physical_to_logical.masked_fill(physical_to_logical < 0, invalid_idx)
+            .unsqueeze(0)
+            .expand_as(expert_load_window)
+            .long(),
+            src=expert_load_window,
+        )
+
+        loads = logical_expert_load_window[..., :-1]
+        total = loads.sum(dim=0)
+        if not self.policy.needs_prefill_load:
+            return EplbStats(total, *topology)
+        with gpu_sync_allowed():
+            has_prefill = self.expert_load_window_has_prefill.to(
+                self.device, loads.dtype
+            ).view(-1, 1, 1)
+        return PhasedEplbStats(total, *topology, (loads * has_prefill).sum(dim=0))
+
+    def start_async_loop(self) -> None:
+        if self.parallel_config.eplb_config.rebalance and self.async_worker is None:
             self.async_worker_stop.clear()
-            self.async_worker = start_async_worker(
-                self,
-                is_profile=is_profile,
-            )
+            self.async_worker = start_async_worker(self)
 
     def stop_async_loop(self, timeout: float = 5) -> None:
         """Cancel and stop the async worker before releasing model resources."""
@@ -1336,12 +1095,10 @@ class EplbState:
             self.async_worker = None
         self.policy_process = None
 
-    def drain_async(self) -> None:
-        """Drain in-flight async EPLB by consuming all remaining layer results.
+    def drain_async(self, *, commit: bool = False) -> None:
+        """Consume remaining transfers before an elastic group change.
 
-        Each pending result is acknowledged (consumed_event recorded) so the
-        async worker can proceed, but the transferred weights are intentionally
-        NOT applied — a full rearrange is expected to follow.
+        Discard obsolete results unless installing the scale-down placement.
 
         Ranks are kept in lockstep via _all_ranks_result_ready (all_reduce
         on the EP CPU group).  The async worker's coordinated-stop collectives
@@ -1350,8 +1107,7 @@ class EplbState:
 
         No-op when no async cycle is in progress (rebalanced=False).
         """
-        if not self.is_async:
-            return
+        self._pending_balancedness.clear()
         for model_key, ms in self.model_states.items():
             needs_drain = ms.rebalanced
             if needs_drain:
@@ -1361,6 +1117,9 @@ class EplbState:
                 )
             while ms.rebalanced:
                 if self._all_ranks_result_ready(ms):
+                    if commit:
+                        ms._move_to_workspace(get_ep_group().rank_in_group)
+                        continue
                     result = ms.pending_result
                     assert result is not None
                     if result.layer_idx == ms.model.num_moe_layers - 1:
@@ -1402,8 +1161,8 @@ class EplbState:
         return num_pending == 0
 
     def _allreduce_list(self, tensor_list: list[torch.Tensor]) -> list[torch.Tensor]:
-        """All-reduce a list of tensors."""
-        ep_group = get_ep_group().device_group
+        """Reduce CPU load snapshots for all models in one Gloo call."""
+        ep_group = get_ep_group().cpu_group
         if len(tensor_list) == 1:
             all_reduce(tensor_list[0], group=ep_group)
             return tensor_list
@@ -1415,15 +1174,6 @@ class EplbState:
             chunk.view_as(tensor)
             for chunk, tensor in zip(flat.split(sizes), tensor_list)
         ]
-
-    def _sync_load_pass(self) -> list[torch.Tensor]:
-        """Sync the expert load pass across all ranks for log stats.
-        Doesn't update the expert load pass in eplb_model_state.
-        """
-        load_pass_list = []
-        for eplb_model_state in self.model_states.values():
-            load_pass_list.append(eplb_model_state.expert_load_pass.clone())
-        return self._allreduce_list(load_pass_list)
 
     @classmethod
     def from_mapping(
@@ -1564,41 +1314,16 @@ class EplbLayerState:
         self.logical_replica_count = logical_replica_count[moe_layer_idx]
 
 
-def _node_count_with_rank_mapping(
-    pg: ProcessGroup | StatelessProcessGroup,
-    rank_mapping: dict[int, int],
-) -> int:
-    if isinstance(pg, ProcessGroup):
-        world_size = torch.distributed.get_world_size(group=pg)
-    else:
-        world_size = pg.world_size
-
-    if world_size == 1:
-        return 1
-
-    # Build node assignment map
-    node_assignment = [0] * world_size  # rank -> node_id
-    next_node_id = 0
-
-    for current_rank in range(world_size):
-        if node_assignment[current_rank] != 0:
-            continue  # Already assigned to a node
-
-        assert current_rank in rank_mapping
-        if rank_mapping[current_rank] == -1:
-            continue  # Pending shutdown
-
-        # Assign current rank to a new node
-        next_node_id += 1
-        node_assignment[current_rank] = next_node_id
-
-        # Find all ranks on the same node as current_rank
-        same_node_flags = in_the_same_node_as(pg, current_rank)
-        for other_rank, is_same_node in enumerate(same_node_flags):
-            if is_same_node and node_assignment[other_rank] == 0:
-                node_assignment[other_rank] = next_node_id
-
-    return next_node_id
+def _remaining_node_count(pg: StatelessProcessGroup, new_ep_size: int) -> int:
+    """Count nodes hosting at least one of the surviving EP ranks."""
+    seen: set[int] = set()
+    nodes = 0
+    for rank in range(new_ep_size):
+        if rank not in seen:
+            nodes += 1
+            peers = in_the_same_node_as(pg, rank)
+            seen.update(i for i, local in enumerate(peers) if local)
+    return nodes
 
 
 def compute_logical_maps(

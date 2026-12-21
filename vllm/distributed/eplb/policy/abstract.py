@@ -47,10 +47,7 @@ class PhasedEplbStats(EplbStats):
 
 class AbstractEplbPolicy(ABC):
     needs_prefill_load: bool = False
-    """Plan from `PhasedEplbStats` (synchronous and async rearrangements)."""
-    gates_itself: bool = False
-    """The policy returns the old map when moving is not worth it, so no
-    platform gate is applied on top."""
+    """Plan from PhasedEplbStats."""
 
     @abstractmethod
     def rebalance_experts(

@@ -897,10 +897,9 @@ def test_autotune_cache_key_normalizes_non_shape_eplb_fields():
     draft = config(num_redundant_experts=4, draft_num_redundant_experts=8)
     assert len({key(eplb), key(redundant), key(draft)}) == 3
 
-    # Elastic EP + use_async=True requires NIXL, so it normalizes to False.
     elastic = {"enable_elastic_ep": True, "num_redundant_experts": 0}
-    elastic_a = config(**elastic, use_async=False)
-    elastic_b = config(**elastic, use_async=False, step_interval=9999)
+    elastic_a = config(**elastic)
+    elastic_b = config(**elastic, step_interval=9999)
     assert key(elastic_a) == key(elastic_b)
 
 

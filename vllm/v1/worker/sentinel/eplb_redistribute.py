@@ -277,6 +277,7 @@ def reset_eplb_async_state(eplb_state: EplbState | None) -> None:
     # a result or stores an error after this point sees the change and
     # discards it.
     eplb_state.ft_reset_epoch += 1
+    eplb_state._pending_balancedness.clear()
     eplb_state.async_worker_recoverable_error = None
     for ms in eplb_state.model_states.values():
         result = ms.pending_result

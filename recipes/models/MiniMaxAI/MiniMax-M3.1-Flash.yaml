@@ -610,7 +610,7 @@ presets:
           - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
           - "--enable-eplb"
           - "--eplb-config"
-          - '{"communicator":"symm_mem","num_redundant_experts":16,"window_size":1000,"step_interval":3000,"use_async":true,"log_balancedness":true,"log_balancedness_interval":3000}'
+          - '{"communicator":"nixl","num_redundant_experts":16,"window_size":1000,"step_interval":3000,"log_balancedness":true,"log_balancedness_interval":3000}'
           - "--numa-bind-nodes"
           - "0"
           - "0"

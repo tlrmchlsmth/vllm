@@ -118,18 +118,3 @@ def warn_ft_config_conflicts(parallel_config: "ParallelConfig") -> None:
                 limit,
                 limit_name,
             )
-
-    communicator = parallel_config.eplb_config.communicator
-    # pynccl is a raw NCCL communicator, so the torch NCCL watchdog does not
-    # monitor it. Elastic EP promotes torch_nccl to pynccl.
-    if (
-        parallel_config.enable_eplb
-        and communicator == "torch_nccl"
-        and not parallel_config.enable_elastic_ep
-    ):
-        logger.warning(
-            "Fault tolerance: EPLB communicator '%s' uses a torch NCCL process "
-            "group, and the NCCL watchdog aborts the process when a collective "
-            "fails. Use the 'nixl' or 'torch_gloo' communicator.",
-            communicator,
-        )

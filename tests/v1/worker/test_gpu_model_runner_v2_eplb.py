@@ -34,7 +34,6 @@ class FakeEplbState:
         self.step_calls: list[tuple[bool, bool, bool]] = []
         self.async_started = False
         self.async_stopped = 0
-        self.is_async = True
         self.update_mapping_calls: list[tuple[Any, torch.Tensor]] = []
         FakeEplbState.instances.append(self)
 

@@ -128,10 +128,6 @@ class ncclDataTypeEnum:
         }
 
     @classmethod
-    def supports_torch_dtype(cls, dtype: torch.dtype) -> bool:
-        return dtype in cls._torch_to_nccl_map()
-
-    @classmethod
     def try_from_torch(cls, dtype: torch.dtype) -> int | None:
         return cls._torch_to_nccl_map().get(dtype)
 

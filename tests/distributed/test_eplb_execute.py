@@ -9,7 +9,6 @@ import torch
 import torch.distributed
 
 import vllm.distributed.eplb.eplb_communicator as eplb_comm
-import vllm.distributed.eplb.rebalance_execute as rebalance_exec
 import vllm.utils.gpu_sync_debug as gsd
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed.eplb.eplb_communicator import (
@@ -19,7 +18,6 @@ from vllm.distributed.eplb.eplb_communicator import (
 )
 from vllm.distributed.eplb.rebalance_execute import (
     move_from_buffer,
-    rearrange_expert_weights_inplace,
     transfer_layer,
 )
 from vllm.distributed.parallel_state import (
@@ -29,7 +27,7 @@ from vllm.distributed.parallel_state import (
 from vllm.model_executor.models.interfaces import MixtureOfExperts
 from vllm.platforms import current_platform
 
-from .eplb_utils import distributed_run, set_env_vars_and_device
+from .eplb_utils import distributed_run, set_env_vars_and_device, transfer_layers
 
 
 def _test_nixl_disconnect_releases_peer_metadata(env, world_size):
@@ -46,9 +44,7 @@ def _test_nixl_disconnect_releases_peer_metadata(env, world_size):
     assert isinstance(communicator, NixlEplbCommunicator)
     old = torch.arange(world_size * 2).reshape(1, -1)
     target = old.roll(2, dims=1)
-    rearrange_expert_weights_inplace(
-        old, target, weights, buffer, group.device_group, communicator
-    )
+    transfer_layers(old, target, weights, buffer, group.device_group, communicator)
     torch.testing.assert_close(
         weights[0][0], torch.full_like(weights[0][0], float((rank - 1) % world_size))
     )
@@ -118,7 +114,6 @@ def test_async_eplb_worker_stops_before_model_teardown(
         enable_expert_parallel=True,
         enable_eplb=True,
         eplb_config={
-            "use_async": True,
             "step_interval": 4,
             "window_size": 2,
             "num_redundant_experts": 2,
@@ -176,16 +171,6 @@ def test_set_eplb_state_registers_byte_dtypes_as_uint8_views(dtype):
     assert torch.equal(scale.view(torch.uint8), registered_scale)
 
 
-def _skip_unless_symm_mem(world_size: int) -> None:
-    if not current_platform.is_cuda() or not current_platform.is_fully_connected(
-        [
-            current_platform.visible_device_id_to_physical_device_id(i)
-            for i in range(world_size)
-        ]
-    ):
-        pytest.skip("symm_mem requires NVLink-connected CUDA GPUs")
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_gloo_receive_staging_does_not_force_gpu_sync(monkeypatch):
     """Gloo receives must reach the GPU without an implicit pageable copy."""
@@ -211,51 +196,6 @@ def test_gloo_receive_staging_does_not_force_gpu_sync(monkeypatch):
     communicator.add_recv([dst], src_rank=1, expert_id=0)
     gsd.with_gpu_sync_check(communicator.execute)()
     torch.testing.assert_close(dst.cpu(), torch.full((32,), 7.0))
-
-
-def test_profile_buffer_reservation_gloo_skip_and_nccl_reuse(monkeypatch):
-    """Profile mode skips NCCL reservation for gloo and reuses expert_buffer
-    for NCCL communicators."""
-    monkeypatch.setattr(eplb_comm, "is_local_first_rank", lambda: False)
-    fake_group = SimpleNamespace(size=lambda: 2, rank=lambda: 0)
-    indices = torch.tensor([[0, 1, 2, 3]])
-    weights = [[torch.ones(2, 4), torch.full((2, 2), 2.0)]]
-    expert_buffer = [torch.empty_like(w) for w in weights[0]]
-
-    captured_recv_lists: list[list[torch.Tensor]] = []
-    barrier_calls = 0
-
-    def fake_barrier(*args, **kwargs):
-        nonlocal barrier_calls
-        barrier_calls += 1
-
-    def fake_all_gather(tensor_list, tensor, group=None):
-        assert group is fake_group
-        captured_recv_lists.append(list(tensor_list))
-
-    monkeypatch.setattr(torch.distributed, "barrier", fake_barrier)
-    monkeypatch.setattr(rebalance_exec, "all_gather", fake_all_gather)
-
-    # Gloo stages through CPU and must not run dummy NCCL collectives.
-    gloo = eplb_comm.TorchDistGlooStagedEplbCommunicator(cpu_group=None)
-    assert gloo.needs_profile_buffer_reservation is False
-    rearrange_expert_weights_inplace(
-        indices, indices, weights, expert_buffer, fake_group, gloo, is_profile=True
-    )
-    assert barrier_calls == 0
-    assert captured_recv_lists == []
-
-    # NCCL keeps profile reservation and reuses expert_buffer in place.
-    nccl = eplb_comm.TorchDistNcclEplbCommunicator(ep_group=fake_group)
-    assert nccl.needs_profile_buffer_reservation is True
-    rearrange_expert_weights_inplace(
-        indices, indices, weights, expert_buffer, fake_group, nccl, is_profile=True
-    )
-    assert barrier_calls == len(weights[0])
-    assert len(captured_recv_lists) == len(weights[0])
-    for recv_list, expected_buf in zip(captured_recv_lists, expert_buffer):
-        assert len(recv_list) == 2
-        assert all(buf is expected_buf for buf in recv_list)
 
 
 def create_expert_indices_with_redundancy(
@@ -619,7 +559,6 @@ def _test_async_transfer_layer_without_mtp_worker(
             expert_weights=expert_weights,
             expert_buffer=expert_buffer,
         )
-        expert_buffer = communicator.owned_expert_buffer or expert_buffer
         communicator.set_stream(stream)
         stream.wait_stream(torch.accelerator.current_stream(device))
 
@@ -744,10 +683,9 @@ def _test_rearrange_expert_weights_with_redundancy(
             expert_weights=expert_weights,
             expert_buffer=expert_buffer,
         )
-        expert_buffer = communicator.owned_expert_buffer or expert_buffer
 
         # Execute weight rearrangement
-        rearrange_expert_weights_inplace(
+        transfer_layers(
             old_indices,
             new_indices,
             expert_weights,
@@ -809,7 +747,7 @@ def _test_rearrange_expert_weights_with_redundancy(
 )
 @pytest.mark.parametrize(
     "eplb_communicator",
-    ["torch_nccl", "torch_gloo", "torch_xccl", "pynccl", "nixl", "symm_mem"],
+    ["torch_gloo", "nixl"],
 )
 def test_rearrange_expert_weights_with_redundancy(
     world_size,
@@ -823,14 +761,8 @@ def test_rearrange_expert_weights_with_redundancy(
         pytest.skip("NIXL is not available")
     if eplb_communicator == "nixl" and current_platform.is_xpu():
         pytest.skip("NIXL does not support XPU")
-    if eplb_communicator in ("torch_nccl", "pynccl") and not torch.cuda.is_available():
-        pytest.skip(f"{eplb_communicator} requires CUDA")
-    if eplb_communicator == "torch_xccl" and not current_platform.is_xpu():
-        pytest.skip("torch_xccl requires XPU")
     if torch.accelerator.device_count() < world_size:
         pytest.skip(f"Need at least {world_size} GPUs to run the test")
-    if eplb_communicator == "symm_mem":
-        _skip_unless_symm_mem(world_size)
     distributed_run(
         _test_rearrange_expert_weights_with_redundancy,
         world_size,
@@ -886,16 +818,15 @@ def _test_rearrange_expert_weights_no_change(env, world_size) -> None:
             original_weights.append(layer_copy)
 
         expert_buffer = [torch.empty_like(w) for w in expert_weights[0]]
-        default_backend = "torch_xccl" if current_platform.is_xpu() else "torch_nccl"
         communicator = create_eplb_communicator_or_raise(
             group_coordinator=ep_group_coordinator,
-            backend=default_backend,
+            backend="torch_gloo",
             expert_weights=expert_weights,
             expert_buffer=expert_buffer,
         )
 
         # Execute rearrangement (should be no change)
-        rearrange_expert_weights_inplace(
+        transfer_layers(
             indices,
             indices,  # Same indices
             expert_weights,
@@ -931,9 +862,7 @@ def _test_rearrange_expert_weights_no_change(env, world_size) -> None:
         (2, 2, 2, 3),
     ],
 )
-@pytest.mark.parametrize(
-    "eplb_communicator", ["torch_gloo", "torch_xccl", "pynccl", "nixl", "symm_mem"]
-)
+@pytest.mark.parametrize("eplb_communicator", ["torch_gloo", "nixl"])
 def test_async_transfer_layer_without_mtp(
     world_size: int,
     num_layers: int,
@@ -946,14 +875,8 @@ def test_async_transfer_layer_without_mtp(
         pytest.skip("NIXL is not available")
     if eplb_communicator == "nixl" and current_platform.is_xpu():
         pytest.skip("NIXL does not support XPU")
-    if eplb_communicator == "torch_xccl" and not current_platform.is_xpu():
-        pytest.skip("torch_xccl requires XPU")
-    if eplb_communicator == "pynccl" and not current_platform.is_cuda_alike():
-        pytest.skip("pynccl requires CUDA or ROCm")
     if torch.accelerator.device_count() < world_size:
         pytest.skip(f"Need at least {world_size} GPUs to run the test")
-    if eplb_communicator == "symm_mem":
-        _skip_unless_symm_mem(world_size)
 
     distributed_run(
         _test_async_transfer_layer_without_mtp_worker,
@@ -978,110 +901,7 @@ def test_rearrange_expert_weights_no_change(world_size):
     )
 
 
-def _test_rearrange_expert_weights_profile_mode(env, world_size) -> None:
-    set_env_vars_and_device(env)
-
-    vllm_config = VllmConfig()
-    vllm_config.parallel_config.tensor_parallel_size = world_size
-
-    with set_current_vllm_config(vllm_config):
-        ensure_model_parallel_initialized(
-            tensor_model_parallel_size=world_size, pipeline_model_parallel_size=1
-        )
-
-        ep_group_coordinator = get_tp_group()
-        ep_group = ep_group_coordinator.device_group
-        cpu_group = ep_group_coordinator.cpu_group
-        ep_rank = torch.distributed.get_rank()
-        accelerator_type = torch.accelerator.current_accelerator().type
-        device = torch.device(f"{accelerator_type}:{ep_rank}")
-
-        num_layers = 1
-        num_local_experts = 2
-        total_physical_experts = world_size * num_local_experts
-        num_logical_experts = total_physical_experts // 2
-        hidden_sizes = [32]
-
-        # Create different index distributions
-        old_redundancy = create_redundancy_config(
-            num_logical_experts, total_physical_experts
-        )
-        new_redundancy = create_redundancy_config(
-            num_logical_experts, total_physical_experts
-        )
-
-        old_indices = create_expert_indices_with_redundancy(
-            num_layers, num_logical_experts, total_physical_experts, old_redundancy
-        )
-        new_indices = create_expert_indices_with_redundancy(
-            num_layers, num_logical_experts, total_physical_experts, new_redundancy
-        )
-
-        expert_weights = create_expert_weights(
-            num_layers, num_local_experts, hidden_sizes, ep_rank, device, old_indices
-        )
-
-        # Save original weights
-        original_weights = []
-        for layer_weights in expert_weights:
-            layer_copy = []
-            for weight in layer_weights:
-                layer_copy.append(weight.clone())
-            original_weights.append(layer_copy)
-
-        expert_buffer = [torch.empty_like(w) for w in expert_weights[0]]
-        default_backend = "torch_xccl" if current_platform.is_xpu() else "torch_nccl"
-        communicator = create_eplb_communicator_or_raise(
-            group_coordinator=ep_group_coordinator,
-            backend=default_backend,
-            expert_weights=expert_weights,
-            expert_buffer=expert_buffer,
-        )
-
-        # Execute profile mode rearrangement
-        rearrange_expert_weights_inplace(
-            old_indices,
-            new_indices,
-            expert_weights,
-            expert_buffer,
-            ep_group,
-            communicator,
-            is_profile=True,
-        )
-
-    # In profile mode, the weights should remain unchanged
-    local_ok = True
-    for layer in range(num_layers):
-        for weight_idx in range(len(hidden_sizes)):
-            if not torch.equal(
-                expert_weights[layer][weight_idx],
-                original_weights[layer][weight_idx],
-            ):
-                local_ok = False
-                print(
-                    "test_rearrange_expert_weights_profile_mode failed: "
-                    f"layer={layer}, weight_idx={weight_idx}",
-                    flush=True,
-                )
-    assert_verification_synced(
-        local_ok,
-        "Profile-mode EPLB verification failed on at least one rank.",
-        cpu_group=cpu_group,
-    )
-
-
-@pytest.mark.parametrize("world_size", [2, 4])
-def test_rearrange_expert_weights_profile_mode(world_size):
-    """Test profile mode (should not copy actual weights)"""
-    if torch.accelerator.device_count() < world_size:
-        pytest.skip(f"Need at least {world_size} GPUs to run the test")
-    distributed_run(
-        _test_rearrange_expert_weights_profile_mode,
-        world_size,
-    )
-
-
-def _test_eplb_communicator_pipeline_parallel(env, world_size, backend):
+def _test_eplb_communicator_pipeline_parallel(env, world_size):
     set_env_vars_and_device(env)
     config = VllmConfig()
     config.parallel_config.tensor_parallel_size = 2
@@ -1099,7 +919,7 @@ def _test_eplb_communicator_pipeline_parallel(env, world_size, backend):
         recv_tensor = torch.empty_like(send_tensor)
         communicator = create_eplb_communicator_or_raise(
             group_coordinator=ep_group,
-            backend=backend,
+            backend="torch_gloo",
             expert_weights=[[send_tensor]],
             expert_buffer=[recv_tensor],
         )
@@ -1112,9 +932,8 @@ def _test_eplb_communicator_pipeline_parallel(env, world_size, backend):
 
 
 @pytest.mark.parametrize("world_size", [2, 4])
-@pytest.mark.parametrize("backend", ["torch_nccl", "torch_gloo"])
-def test_eplb_communicator_pipeline_parallel(world_size, backend):
+def test_eplb_communicator_pipeline_parallel(world_size):
     """Transfer weights within each PP stage, including nonzero global ranks."""
     if torch.accelerator.device_count() < world_size:
         pytest.skip(f"Need at least {world_size} GPUs to run the test")
-    distributed_run(_test_eplb_communicator_pipeline_parallel, world_size, backend)
+    distributed_run(_test_eplb_communicator_pipeline_parallel, world_size)

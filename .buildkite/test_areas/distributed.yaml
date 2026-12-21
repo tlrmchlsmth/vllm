@@ -542,7 +542,6 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - vllm/platforms/rocm.py
-      # symm_mem EPLB cases are CUDA-only.
       commands:
       - pytest -v -s tests/distributed/test_pp_transport.py
       - pytest -v -s tests/distributed/test_symm_mem_allreduce.py

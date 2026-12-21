@@ -7,8 +7,7 @@ import logging
 import pytest
 
 from vllm.config.fault_tolerance import FaultToleranceConfig, warn_ft_config_conflicts
-from vllm.config.parallel import EPLBConfig, ParallelConfig
-from vllm.platforms import current_platform
+from vllm.config.parallel import ParallelConfig
 
 RECOVERY = "engine_recovery_timeout_sec"
 RPC = "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS"
@@ -64,34 +63,3 @@ def test_ft_kernel_timeout_defaults():
         "nixl_ep": 30,
         "flashinfer_nvlink_one_sided": 300,
     }
-
-
-@pytest.mark.parametrize(
-    ("communicator", "warned"),
-    [("torch_nccl", True), ("pynccl", False), ("nixl", False), ("torch_gloo", False)],
-)
-def test_nccl_eplb_communicator_warns(monkeypatch, caplog_vllm, communicator, warned):
-    monkeypatch.setenv(RPC, "60")
-    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
-    messages = _warnings(
-        caplog_vllm,
-        enable_eplb=True,
-        enable_expert_parallel=True,
-        eplb_config=EPLBConfig(communicator=communicator, use_async=False),
-    )
-    assert any("NCCL watchdog" in m for m in messages) is warned
-    if warned:
-        assert any("'nixl' or 'torch_gloo'" in m for m in messages)
-
-
-def test_elastic_ep_promotes_torch_nccl(monkeypatch, caplog_vllm):
-    monkeypatch.setenv(RPC, "60")
-    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
-    messages = _warnings(
-        caplog_vllm,
-        enable_eplb=True,
-        enable_expert_parallel=True,
-        enable_elastic_ep=True,
-        eplb_config=EPLBConfig(communicator="torch_nccl", use_async=False),
-    )
-    assert not any("NCCL watchdog" in m for m in messages)

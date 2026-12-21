@@ -21,7 +21,6 @@ def get_model_args(
     tp_size: int,
     model_max_len: int,
     num_speculative_tokens: int = 1,
-    use_async: bool = True,
 ) -> dict:
     speculative_config = {
         "method": spec_method,
@@ -37,7 +36,6 @@ def get_model_args(
         "window_size": 128,
         "step_interval": 1024,
         "log_balancedness": False,
-        "use_async": use_async,
     }
     model_args = {
         "pretrained": model_name,
@@ -326,7 +324,6 @@ def test_eplb_spec_decode_qwen3_next_mtp_async() -> None:
         spec_method="mtp",
         tp_size=4,
         model_max_len=4096,
-        use_async=True,
     )
     results = lm_eval.simple_evaluate(
         model="vllm",

@@ -39,7 +39,6 @@ from vllm.distributed.ec_transfer import (
     get_ec_transfer,
     has_ec_transfer,
 )
-from vllm.distributed.eplb.eplb_utils import override_envs_for_eplb
 from vllm.distributed.kv_transfer import (
     ensure_kv_transfer_initialized,
     ensure_kv_transfer_shutdown,
@@ -2122,10 +2121,6 @@ def init_worker_distributed_environment(
     from vllm.model_executor.determinism.batch_invariant import init_batch_invariance
 
     init_batch_invariance()
-    override_envs_for_eplb(
-        parallel_config,
-        moe_backend=getattr(vllm_config.kernel_config, "moe_backend", None),
-    )
     set_custom_all_reduce(not parallel_config.disable_custom_all_reduce)
     if (
         parallel_config.dcp_comm_backend == "flashinfer_a2a_fused"

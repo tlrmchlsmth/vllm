@@ -93,3 +93,25 @@ def set_env_vars_and_device(env: dict[str, str]) -> None:
 def _destroy_process_group_if_initialized() -> None:
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         torch.distributed.destroy_process_group()
+
+
+def transfer_layers(old, new, weights, buffer, group, communicator):
+    """Exercise the worker's transfer and commit steps for a fixed placement."""
+    from vllm.distributed.eplb.rebalance_execute import move_from_buffer, transfer_layer
+
+    stream = torch.accelerator.current_stream()
+    communicator.set_stream(stream)
+    for layer, (src, dst) in enumerate(zip(old.cpu(), new.cpu())):
+        metadata = transfer_layer(
+            src,
+            dst,
+            weights[layer],
+            buffer,
+            group,
+            communicator,
+            stream=stream,
+            layer_idx=layer,
+        )
+        stream.synchronize()
+        move_from_buffer(weights[layer], buffer, metadata, dst.numpy(), group.rank())
+        stream.synchronize()
